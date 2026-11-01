@@ -1,14 +1,15 @@
 // Data / backend layer. Swap these functions for real REST endpoints later
 // (e.g. Node + Express + Firestore Admin, or Python FastAPI running the GNN model).
-import { getFirestore, collection, addDoc, query, where, orderBy, limit, getDocs, doc, getDoc, setDoc }
-  from "https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js";
+import { app } from "./firebase.js";
 
-let db = null;
-export const initApi = app => { db = getFirestore(app); };
+async function loadFirestore() {
+  const firestore = await import("firebase/firestore");
+  return { firestore, db: firestore.getFirestore(app) };
+}
 
 // ---- Sample traffic (replace with fetch("/api/traffic?hour=9") for a live backend)
 export async function loadTraffic() {
-  const res = await fetch("data/traffic.json");
+  const res = await fetch("/traffic.json");
   return res.json();
 }
 
@@ -41,20 +42,43 @@ const lsKey = uid => `dtc_history_${uid}`;
 
 export async function saveTrip(uid, trip) {
   trip.createdAt = Date.now();
-  try { await addDoc(collection(db, "trips"), { uid, ...trip }); }
-  catch { const h = JSON.parse(localStorage.getItem(lsKey(uid)) || "[]"); h.unshift(trip); localStorage.setItem(lsKey(uid), JSON.stringify(h.slice(0, 20))); }
+  try {
+    const { firestore, db } = await loadFirestore();
+    await firestore.addDoc(firestore.collection(db, "trips"), { uid, ...trip });
+  } catch {
+    const history = JSON.parse(localStorage.getItem(lsKey(uid)) || "[]");
+    history.unshift(trip);
+    localStorage.setItem(lsKey(uid), JSON.stringify(history.slice(0, 20)));
+  }
 }
 export async function getTrips(uid) {
   try {
-    const q = query(collection(db, "trips"), where("uid", "==", uid), orderBy("createdAt", "desc"), limit(10));
-    return (await getDocs(q)).docs.map(d => d.data());
-  } catch { return JSON.parse(localStorage.getItem(lsKey(uid)) || "[]"); }
+    const { firestore, db } = await loadFirestore();
+    const tripsQuery = firestore.query(
+      firestore.collection(db, "trips"),
+      firestore.where("uid", "==", uid),
+      firestore.orderBy("createdAt", "desc"),
+      firestore.limit(10),
+    );
+    return (await firestore.getDocs(tripsQuery)).docs.map(document => document.data());
+  } catch {
+    return JSON.parse(localStorage.getItem(lsKey(uid)) || "[]");
+  }
 }
 export async function getEquity(uid) {
-  try { const s = await getDoc(doc(db, "users", uid)); return s.exists() ? s.data().equity || 0 : 0; }
-  catch { return +localStorage.getItem(`dtc_eq_${uid}`) || 0; }
+  try {
+    const { firestore, db } = await loadFirestore();
+    const snapshot = await firestore.getDoc(firestore.doc(db, "users", uid));
+    return snapshot.exists() ? snapshot.data().equity || 0 : 0;
+  } catch {
+    return +localStorage.getItem(`dtc_eq_${uid}`) || 0;
+  }
 }
 export async function setEquity(uid, equity) {
-  try { await setDoc(doc(db, "users", uid), { equity }, { merge: true }); }
-  catch { localStorage.setItem(`dtc_eq_${uid}`, equity); }
+  try {
+    const { firestore, db } = await loadFirestore();
+    await firestore.setDoc(firestore.doc(db, "users", uid), { equity }, { merge: true });
+  } catch {
+    localStorage.setItem(`dtc_eq_${uid}`, equity);
+  }
 }

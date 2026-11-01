@@ -4,6 +4,7 @@
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
+#root{height:100%}
 body{font-family:Manrope,system-ui,sans-serif;background:var(--ink);color:var(--chalk);font-size:14px}
 [hidden]{display:none!important}
 h1,h2,h3{margin:0}
@@ -74,3 +75,4 @@ a{color:var(--paint)}
   .map-wrap{min-height:60vh}
 }
 @media(prefers-reduced-motion:reduce){.auth-hero path{animation:none;stroke-dashoffset:0}}
+

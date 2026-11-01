@@ -1,83 +1,16 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Digital Traffic Cop – Smart Maps</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="./style.css">
-</head>
-<body>
-
-<!-- LOGIN -->
-<section id="auth-view" class="auth">
-  <div class="auth-hero">
-    <h1>One city.<br>Many roads.<br>Zero herd.</h1>
-    <p>Digital Traffic Cop splits drivers across the whole network so the highway never collapses, and everyone arrives sooner over a month.</p>
-    <svg viewBox="0 0 400 120" aria-hidden="true"><path class="r1" d="M0 60 H400"/><path class="r2" d="M0 60 C100 0 300 0 400 60"/><path class="r3" d="M0 60 C100 120 300 120 400 60"/></svg>
-  </div>
-  <form id="auth-form" class="auth-card" novalidate>
-    <h2 id="auth-title">Sign in</h2>
-    <label>Email<input id="email" type="email" autocomplete="email" required></label>
-    <label>Password<input id="password" type="password" autocomplete="current-password" minlength="6" required></label>
-    <p id="auth-error" class="error" role="alert"></p>
-    <button class="btn primary" type="submit" id="auth-submit">Sign in</button>
-    <button class="btn" type="button" id="google-btn">Continue with Google</button>
-    <p class="muted">
-      <span id="auth-switch-text">New here?</span>
-      <a href="#" id="auth-switch">Create an account</a>
-    </p>
-  </form>
-</section>
-
-<!-- APP -->
-<div id="app-view" class="app" hidden>
-  <header class="topbar">
-    <div class="brand"><span class="dot"></span>Traffic Cop</div>
-    <div class="user"><span id="user-email"></span><button class="btn small" id="logout">Sign out</button></div>
-  </header>
-
-  <aside class="panel left">
-    <h3>Directions</h3>
-    <label>From<input id="from" placeholder="Search or click the map"></label>
-    <label>To<input id="to" placeholder="Search or click the map"></label>
-    <div class="row">
-      <button class="btn primary" id="go">Get directions</button>
-      <button class="btn" id="swap" title="Swap">⇅</button>
-    </div>
-
-    <h3>Cohort simulation</h3>
-    <label>Cars on this corridor: <b id="cohort-val">500</b>
-      <input id="cohort" type="range" min="50" max="1500" step="50" value="500"></label>
-    <label class="check"><input id="traffic-toggle" type="checkbox" checked> Show sample traffic</label>
-    <label>Hour of day: <b id="hour-val">9:00</b>
-      <input id="hour" type="range" min="0" max="23" value="9"></label>
-
-    <h3>Trip history</h3>
-    <ul id="history" class="history"></ul>
-  </aside>
-
-  <main class="map-wrap" id="map-wrap">
-    <div id="map"></div>
-    <button class="btn map-btn" id="expand" aria-label="Enlarge map">Enlarge map</button>
-    <div id="toast" class="toast" role="status"></div>
-  </main>
-
-  <aside class="panel right">
-    <h3>Routes</h3>
-    <div id="routes" class="routes"><p class="muted">Enter a start and destination to compare routes.</p></div>
-    <h3>Load balancer</h3>
-    <div id="split" class="split"><p class="muted">The split of your cohort appears here.</p></div>
-    <h3>Fairness</h3>
-    <p class="muted">Rolling equity score</p>
-    <p class="score" id="equity">0</p>
-    <p class="muted small-t">Take a longer route today, get priority on the express lane tomorrow.</p>
-  </aside>
-</div>
-
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<script type="module" src="./app.js"></script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#14212b" />
+    <title>Digital Traffic Cop – Smart Maps</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
 </html>
