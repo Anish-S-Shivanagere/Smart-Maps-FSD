@@ -1,48 +1,25 @@
-# Digital Traffic Cop – Smart Maps
+﻿# Smart Maps FSD
 
-A React single page app bundled with Vite. It combines Firebase authentication and trip history with Leaflet maps, OSRM routes, and a sample traffic simulation.
-
-## Run locally
-
-1. Install dependencies with `npm install`.
-2. Start the development server with `npm run dev`.
-3. Open the local URL printed by Vite and sign in.
-
-Firebase web configuration is in `src/firebase-config.js`. Enable Email/Password and Google sign-in in Firebase Authentication, and enable Firestore. Firestore access should be restricted with security rules before deployment.
-
-MapTiler tiles use `VITE_MAPTILER_API_KEY` from `.env.local`. Copy `.env.example` to `.env.local` and add your MapTiler key there. Restrict the key to your app's allowed origins in MapTiler Cloud before deployment.
+Bengaluru traffic routing app with a React and MapLibre frontend, Firebase Authentication, a FastAPI routing service, and Supabase for PostGIS road data, realtime traffic, trip history, and rolling equity scores.
 
 ## Project layout
 
-- `src/main.jsx` – React entry point and global styles.
-- `src/App.jsx` – authentication, application UI, and Leaflet map integration.
-- `src/api.js` – traffic loading, routing, geocoding, trip history, and equity persistence.
-- `src/algorithms.js` – congestion and route allocation algorithms.
-- `src/firebase.js` – Firebase app, Auth, and Firestore initialization.
-- `src/firebase-config.js` – Firebase web app settings.
-- `.env.local` – local MapTiler API key; excluded from Git.
-- `src/style.css` – application styles.
-- `public/traffic.json` – sample traffic zones and hourly profile.
+- FRONTEND/ contains the Vite app and browser environment template.
+- BACKEND/ contains the FastAPI service, GeoPackage importer, and Python requirements.
+- supabase/migrations/ contains the database schema, Row Level Security rules, and Realtime setup.
 
-## Build
+## Setup
 
-Run `npm run build` to create the production bundle in `dist/`, or `npm run preview` to serve that bundle locally.
+1. From the project root, install the frontend dependencies with npm install.
+2. Copy FRONTEND/.env.example to FRONTEND/.env.local and fill in the Firebase web config, Supabase URL/anon key, and MapTiler key. Set VITE_API_BASE_URL to the FastAPI service URL.
+3. Create the Python environment and install backend requirements as described in BACKEND/README.md.
+4. Add the Firebase project as a Third-Party Auth integration in the Supabase dashboard, then apply both SQL migrations in supabase/migrations/ from the Supabase SQL Editor.
+5. Configure the PostgreSQL connection URL in the ignored `BACKEND/.env`. For an IPv4 network, copy the Session pooler URL from Supabase **Connect** and replace its password with the database password. URL-encode reserved characters in the password. Import `BACKEND/Data/bengaluru.gpkg` as described in `BACKEND/README.md`.
+6. Start FastAPI from `BACKEND` in one terminal with `py -3.14 -m uvicorn main:app --reload`.
+7. Start the frontend from the project root in another terminal with `npm run dev`.
 
-## Firestore rules (starter)
+The Supabase anon key is intended for browser use with RLS enabled. Keep the database password and any Supabase secret or service-role key out of the frontend and source control. See supabase/README.md for the Firebase connection and admin setup.
 
-```text
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{db}/documents {
-    match /trips/{id} {
-      allow read, write: if request.auth != null && request.auth.uid ==
-        (resource == null ? request.resource.data.uid : resource.data.uid);
-    }
-    match /users/{uid} {
-      allow read, write: if request.auth.uid == uid;
-    }
-  }
-}
-```
+## Admin access
 
-The trip history query may need a composite index on `uid` and `createdAt`; Firestore provides a console link if it is required.
+Sign in through /admin with a Firebase account, then grant that account the admin role using its Firebase UID as described in supabase/README.md. The database policy enforces admin access for capacity edits.

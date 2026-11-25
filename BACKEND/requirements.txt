@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+google-auth
+requests
+python-dotenv
+networkx
+geopandas
+pyogrio
+pandas
+SQLAlchemy
+GeoAlchemy2
+psycopg[binary,pool]

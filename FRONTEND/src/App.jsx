@@ -1,0 +1,554 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LngLatBounds, Map as MapLibreMap, Marker, NavigationControl } from "maplibre-gl";
+import {
+  observeAuthState,
+  signInWithEmail,
+  signInWithGoogle,
+  signOut,
+  signUpWithEmail,
+} from "./auth.js";
+import {
+  fetchRoutes,
+  geocode,
+  getEquity,
+  getTrips,
+  loadRoads,
+  reverseGeocode,
+  subscribeToRoadTraffic,
+} from "./api.js";
+
+const COLORS = ["#1d4ed8", "#f59e0b", "#7c3aed", "#e11d48"];
+const EMPTY_FEATURE_COLLECTION = { type: "FeatureCollection", features: [] };
+const METERS_PER_DEGREE = 111_320;
+
+function isRoadNearRoute(roadGeometry, routeGeometry, radiusMeters = 220) {
+  const roadCoordinates = roadGeometry?.type === "MultiLineString"
+    ? roadGeometry.coordinates.flat()
+    : roadGeometry?.coordinates || [];
+  const routeCoordinates = routeGeometry?.coordinates || [];
+  if (roadCoordinates.length < 2 || routeCoordinates.length < 2) return false;
+
+  const cosine = Math.cos((routeCoordinates[0][1] * Math.PI) / 180);
+  const longitudeBuffer = radiusMeters / (METERS_PER_DEGREE * Math.max(cosine, 0.1));
+  const latitudeBuffer = radiusMeters / METERS_PER_DEGREE;
+  const routeBounds = routeCoordinates.reduce((bounds, point) => ({
+    west: Math.min(bounds.west, point[0]),
+    east: Math.max(bounds.east, point[0]),
+    south: Math.min(bounds.south, point[1]),
+    north: Math.max(bounds.north, point[1]),
+  }), { west: Infinity, east: -Infinity, south: Infinity, north: -Infinity });
+  const roadBounds = roadCoordinates.reduce((bounds, point) => ({
+    west: Math.min(bounds.west, point[0]),
+    east: Math.max(bounds.east, point[0]),
+    south: Math.min(bounds.south, point[1]),
+    north: Math.max(bounds.north, point[1]),
+  }), { west: Infinity, east: -Infinity, south: Infinity, north: -Infinity });
+  if (roadBounds.east < routeBounds.west - longitudeBuffer
+    || roadBounds.west > routeBounds.east + longitudeBuffer
+    || roadBounds.north < routeBounds.south - latitudeBuffer
+    || roadBounds.south > routeBounds.north + latitudeBuffer) return false;
+
+  const radiusSquared = radiusMeters ** 2;
+  const segments = routeCoordinates.slice(1).map((end, index) => {
+    const start = routeCoordinates[index];
+    const dx = (end[0] - start[0]) * METERS_PER_DEGREE * cosine;
+    const dy = (end[1] - start[1]) * METERS_PER_DEGREE;
+    return { start, dx, dy, lengthSquared: dx * dx + dy * dy };
+  });
+  const samples = [...roadCoordinates];
+  for (let index = 1; index < roadCoordinates.length; index += 1) {
+    samples.push([
+      (roadCoordinates[index - 1][0] + roadCoordinates[index][0]) / 2,
+      (roadCoordinates[index - 1][1] + roadCoordinates[index][1]) / 2,
+    ]);
+  }
+
+  return samples.some(point => segments.some(segment => {
+    const px = (point[0] - segment.start[0]) * METERS_PER_DEGREE * cosine;
+    const py = (point[1] - segment.start[1]) * METERS_PER_DEGREE;
+    const t = segment.lengthSquared
+      ? Math.max(0, Math.min(1, (px * segment.dx + py * segment.dy) / segment.lengthSquared))
+      : 0;
+    const dx = px - t * segment.dx;
+    const dy = py - t * segment.dy;
+    return dx * dx + dy * dy <= radiusSquared;
+  }));
+}
+
+function friendlyAuthError(error) {
+  const code = error?.code || "";
+  if (["auth/invalid-credential", "auth/wrong-password", "auth/user-not-found"].includes(code)) return "Email or password is incorrect.";
+  if (code === "auth/email-already-in-use") return "That email already has an account. Sign in instead.";
+  if (code === "auth/weak-password") return "Use a stronger password (at least 6 characters).";
+  if (code === "auth/invalid-email") return "Enter a valid email address.";
+  if (code === "auth/popup-closed-by-user") return "Google sign-in was cancelled.";
+  return error?.message || "Could not sign in. Check your Firebase Authentication settings and try again.";
+}
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [signup, setSignup] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [addresses, setAddresses] = useState({ from: "", to: "" });
+  const [coordinates, setCoordinates] = useState({ from: null, to: null });
+  const [showLiveRoads, setShowLiveRoads] = useState(true);
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [roadCount, setRoadCount] = useState(0);
+  const [roadTrafficMode, setRoadTrafficMode] = useState("live");
+  const [roadFeatures, setRoadFeatures] = useState([]);
+  const [routes, setRoutes] = useState([]);
+  const [routeNotice, setRouteNotice] = useState(null);
+  const [routeError, setRouteError] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [history, setHistory] = useState([]);
+  const [equity, setEquityValue] = useState(0);
+  const [toast, setToast] = useState("");
+  const [mapExpanded, setMapExpanded] = useState(false);
+  const [mapReady, setMapReady] = useState(false);
+
+  const mapElementRef = useRef(null);
+  const mapRef = useRef(null);
+  const markerRefs = useRef({ from: null, to: null });
+  const clickStepRef = useRef(0);
+  const fitRoutesRef = useRef(false);
+  const routeLoadingRef = useRef(false);
+  const toastTimerRef = useRef(null);
+
+  const showToast = useCallback(message => {
+    setToast(message);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(""), 3500);
+  }, []);
+
+  const routeInfo = useMemo(() => routes.map(route => ({ route })), [routes]);
+
+  const setMapPoint = useCallback((key, latlng, label) => {
+    setCoordinates(current => ({ ...current, [key]: latlng }));
+    setAddresses(current => ({ ...current, [key]: label }));
+    const map = mapRef.current;
+    if (!map) return;
+    if (markerRefs.current[key]) markerRefs.current[key].remove();
+    markerRefs.current[key] = new Marker({
+      color: key === "from" ? "#2fbf71" : "#e5534b",
+    }).setLngLat([latlng[1], latlng[0]]).addTo(map);
+  }, []);
+
+  const refreshSide = useCallback(async uid => {
+    try {
+      const [nextEquity, trips] = await Promise.all([getEquity(), getTrips(uid)]);
+      setEquityValue(nextEquity);
+      setHistory(trips);
+    } catch {
+      showToast("Could not load your trip history.");
+    }
+  }, [showToast]);
+
+  useEffect(() => observeAuthState(setUser), []);
+
+  useEffect(() => {
+    if (user?.id) {
+      void refreshSide(user.id);
+    } else {
+      setHistory([]);
+      setEquityValue(0);
+    }
+  }, [user?.id, refreshSide]);
+
+  useEffect(() => {
+    if (!user || !mapElementRef.current) return undefined;
+
+    const mapTilerKey = import.meta.env.VITE_MAPTILER_API_KEY?.trim();
+    if (!mapTilerKey || mapTilerKey === "your_maptiler_api_key_here") {
+      showToast("Set VITE_MAPTILER_API_KEY in FRONTEND/.env.local to load the map.");
+      return undefined;
+    }
+
+    setMapReady(false);
+    let disposed = false;
+    let loadVisibleRoads = null;
+    let trafficReloadTimer = null;
+    let unsubscribeRoadUpdates = () => {};
+    let latestRoadRequest = 0;
+    const map = new MapLibreMap({
+      container: mapElementRef.current,
+      style: `https://api.maptiler.com/maps/streets-v4/style.json?key=${encodeURIComponent(mapTilerKey)}`,
+      center: [77.5946, 12.9716],
+      zoom: 12,
+    });
+    mapRef.current = map;
+    map.addControl(new NavigationControl(), "top-right");
+
+    map.once("load", () => {
+      if (disposed) return;
+      map.addSource("road-segments", { type: "geojson", data: EMPTY_FEATURE_COLLECTION });
+      map.addLayer({
+        id: "road-segments-lines",
+        type: "line",
+        source: "road-segments",
+        layout: { "line-cap": "round", "line-join": "round", visibility: "none" },
+        paint: {
+          "line-color": [
+            "case",
+            ["==", ["get", "active_vehicles"], 0], "#98a2ad",
+            ["<", ["/", ["get", "active_vehicles"], ["max", ["get", "capacity"], 1]], 0.5], "#22c55e",
+            ["<", ["/", ["get", "active_vehicles"], ["max", ["get", "capacity"], 1]], 0.85], "#eab308",
+            "#ef4444",
+          ],
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.8, 16, 2.5],
+          "line-opacity": 0.68,
+        },
+      });
+      map.addSource("routes", { type: "geojson", data: EMPTY_FEATURE_COLLECTION });
+      map.addLayer({
+        id: "routes-casing",
+        type: "line",
+        source: "routes",
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: {
+          "line-color": "#ffffff",
+          "line-width": ["case", ["==", ["get", "index"], 0], 12, 9],
+          "line-opacity": 0.95,
+        },
+      });
+      map.addLayer({
+        id: "routes-line",
+        type: "line",
+        source: "routes",
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: {
+          "line-color": ["get", "color"],
+          "line-width": ["case", ["==", ["get", "index"], 0], 7, 4],
+          "line-opacity": ["case", ["==", ["get", "index"], 0], 1, 0.55],
+        },
+      });
+      map.on("click", "routes-line", event => {
+        const index = Number(event.features?.[0]?.properties?.index);
+        if (Number.isInteger(index)) setActiveIndex(index);
+      });
+
+      loadVisibleRoads = async () => {
+        const requestId = ++latestRoadRequest;
+        const bounds = map.getBounds();
+        try {
+          const geojson = await loadRoads({
+            west: bounds.getWest(),
+            south: bounds.getSouth(),
+            east: bounds.getEast(),
+            north: bounds.getNorth(),
+          });
+          if (disposed || requestId !== latestRoadRequest) return;
+          setRoadFeatures(geojson.features);
+          setRoadCount(geojson.features.length);
+          setRoadTrafficMode(geojson.traffic_mode || "live");
+        } catch (error) {
+          if (!disposed) showToast(error.message || "Could not load road traffic.");
+        }
+      };
+      map.on("moveend", loadVisibleRoads);
+      unsubscribeRoadUpdates = subscribeToRoadTraffic(() => {
+        if (disposed || !loadVisibleRoads) return;
+        window.clearTimeout(trafficReloadTimer);
+        trafficReloadTimer = window.setTimeout(() => void loadVisibleRoads(), 300);
+      });
+      void loadVisibleRoads();
+      setMapReady(true);
+    });
+
+    const onMapClick = async event => {
+      if (map.getLayer("routes-line") && map.queryRenderedFeatures(event.point, { layers: ["routes-line"] }).length) return;
+      const key = clickStepRef.current % 2 === 0 ? "from" : "to";
+      clickStepRef.current += 1;
+      const latlng = [event.lngLat.lat, event.lngLat.lng];
+      setMapPoint(key, latlng, await reverseGeocode(latlng));
+    };
+    map.on("click", onMapClick);
+    const resizeTimer = window.setTimeout(() => map.resize(), 50);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(resizeTimer);
+      window.clearTimeout(trafficReloadTimer);
+      map.off("click", onMapClick);
+      if (loadVisibleRoads) map.off("moveend", loadVisibleRoads);
+      unsubscribeRoadUpdates();
+      Object.values(markerRefs.current).forEach(marker => marker?.remove());
+      map.remove();
+      mapRef.current = null;
+      markerRefs.current = { from: null, to: null };
+      setMapReady(false);
+      setRoadCount(0);
+      setRoadFeatures([]);
+      setRoadTrafficMode("live");
+      setRoutes([]);
+      setRouteNotice(null);
+    };
+  }, [user?.id, setMapPoint, showToast]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const routeGeometry = routeInfo[activeIndex]?.route.geometry;
+    const visibleFeatures = routeGeometry
+      ? roadFeatures.filter(feature => isRoadNearRoute(feature.geometry, routeGeometry))
+      : [];
+    map.getSource("road-segments")?.setData({ type: "FeatureCollection", features: visibleFeatures });
+    map.setLayoutProperty("road-segments-lines", "visibility", showLiveRoads && visibleFeatures.length ? "visible" : "none");
+    setRoadCount(visibleFeatures.length);
+  }, [showLiveRoads, mapReady, roadFeatures, routeInfo, activeIndex]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const features = routeInfo.map((info, index) => ({
+      type: "Feature",
+      properties: { index, color: COLORS[index % COLORS.length] },
+      geometry: info.route.geometry,
+    }));
+    map.getSource("routes")?.setData({ type: "FeatureCollection", features });
+    map.setPaintProperty("routes-casing", "line-width", ["case", ["==", ["get", "index"], activeIndex], 12, 9]);
+    map.setPaintProperty("routes-line", "line-width", ["case", ["==", ["get", "index"], activeIndex], 7, 4]);
+    map.setPaintProperty("routes-line", "line-opacity", ["case", ["==", ["get", "index"], activeIndex], 1, 0.55]);
+
+    if (fitRoutesRef.current && routeInfo.length) {
+      const coordinates = routeInfo[activeIndex]?.route.geometry.coordinates || routeInfo[0].route.geometry.coordinates;
+      if (coordinates.length) {
+        const bounds = new LngLatBounds(coordinates[0], coordinates[0]);
+        coordinates.forEach(coordinate => bounds.extend(coordinate));
+        map.fitBounds(bounds, { padding: 60, maxZoom: 15 });
+      }
+      fitRoutesRef.current = false;
+    }
+  }, [routeInfo, activeIndex, mapReady]);
+
+  useEffect(() => {
+    if (!mapExpanded) return undefined;
+    const resizeTimer = window.setTimeout(() => mapRef.current?.resize(), 50);
+    return () => window.clearTimeout(resizeTimer);
+  }, [mapExpanded]);
+
+  useEffect(() => {
+    const onKeyDown = event => {
+      if (event.key === "Escape") setMapExpanded(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
+
+  const requestRoutes = useCallback(async (from, to, fromAddress = "", toAddress = "") => {
+    const result = await fetchRoutes(from, to, { from: fromAddress, to: toAddress });
+    fitRoutesRef.current = true;
+    setActiveIndex(0);
+    setRoutes(result.routes?.length ? result.routes : [result.route]);
+    setRouteNotice(result);
+    setRouteError("");
+    setEquityValue(result.rolling_equity);
+    if (user?.id) await refreshSide(user.id);
+  }, [refreshSide, user?.id]);
+
+  async function handleGetDirections() {
+    if (routeLoadingRef.current) return;
+    routeLoadingRef.current = true;
+    setRouteLoading(true);
+    setRouteError("");
+    try {
+      let from = coordinates.from;
+      let to = coordinates.to;
+      let fromAddress = addresses.from.trim();
+      let toAddress = addresses.to.trim();
+      if (!from && addresses.from.trim()) {
+        const result = await geocode(addresses.from.trim());
+        from = result.latlng;
+        fromAddress = result.label;
+        setMapPoint("from", result.latlng, result.label);
+      }
+      if (!to && addresses.to.trim()) {
+        const result = await geocode(addresses.to.trim());
+        to = result.latlng;
+        toAddress = result.label;
+        setMapPoint("to", result.latlng, result.label);
+      }
+      if (!from || !to) {
+        showToast("Pick a start and a destination first.");
+        return;
+      }
+      await requestRoutes(from, to, fromAddress, toAddress);
+    } catch (error) {
+      const message = error.message || "Could not find a route.";
+      setRouteError(message);
+      showToast(message);
+    } finally {
+      routeLoadingRef.current = false;
+      setRouteLoading(false);
+    }
+  }
+
+  function handleAddressChange(key, value) {
+    setAddresses(current => ({ ...current, [key]: value }));
+    setCoordinates(current => ({ ...current, [key]: null }));
+  }
+
+  function handleSwap() {
+    if (!coordinates.from || !coordinates.to) return;
+    const oldFrom = { coordinate: coordinates.from, label: addresses.from };
+    const oldTo = { coordinate: coordinates.to, label: addresses.to };
+    setMapPoint("from", oldTo.coordinate, oldTo.label);
+    setMapPoint("to", oldFrom.coordinate, oldFrom.label);
+  }
+
+  async function handleHistorySelect(trip) {
+    if (!trip.fromLL || !trip.toLL) return;
+    setMapPoint("from", trip.fromLL, trip.from || "Start");
+    setMapPoint("to", trip.toLL, trip.to || "Destination");
+    try {
+      await requestRoutes(trip.fromLL, trip.toLL, trip.from, trip.to);
+    } catch (error) {
+      const message = error.message || "Could not load that route.";
+      setRouteError(message);
+      showToast(message);
+    }
+  }
+
+  async function handleAuthSubmit(event) {
+    event.preventDefault();
+    setAuthError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      const email = String(form.get("email")).trim();
+      const password = String(form.get("password"));
+      if (signup) {
+        await signUpWithEmail(email, password);
+      } else {
+        await signInWithEmail(email, password);
+      }
+    } catch (error) {
+      setAuthError(friendlyAuthError(error));
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setAuthError("");
+    try {
+      await signInWithGoogle();
+    } catch (error) {
+      setAuthError(friendlyAuthError(error));
+    }
+  }
+
+  async function handleSignOut() {
+    try {
+      await signOut();
+    } catch (error) {
+      showToast(error.message || "Could not sign out.");
+    }
+  }
+
+  return (
+    <>
+      <section className="auth" hidden={!!user}>
+        <div className="auth-hero">
+          <h1>One city.<br />Many roads.<br />Zero herd.</h1>
+          <p>Digital Traffic Cop splits drivers across the whole network so the highway never collapses, and everyone arrives sooner over a month.</p>
+          <svg viewBox="0 0 400 120" aria-hidden="true">
+            <path className="r1" d="M0 60 H400" />
+            <path className="r2" d="M0 60 C100 0 300 0 400 60" />
+            <path className="r3" d="M0 60 C100 120 300 120 400 60" />
+          </svg>
+        </div>
+        <form className="auth-card" onSubmit={handleAuthSubmit} noValidate>
+          <h2>{signup ? "Create account" : "Sign in"}</h2>
+          <label>Email<input name="email" type="email" autoComplete="email" required /></label>
+          <label>Password<input name="password" type="password" autoComplete={signup ? "new-password" : "current-password"} minLength={6} required /></label>
+          <p className="error" role="alert">{authError}</p>
+          <button className="btn primary" type="submit">{signup ? "Create account" : "Sign in"}</button>
+          <button className="btn" type="button" onClick={handleGoogleSignIn}>Continue with Google</button>
+          <p className="muted">
+            {signup ? "Already registered? " : "New here? "}
+            <a href="#auth" onClick={event => { event.preventDefault(); setSignup(value => !value); setAuthError(""); }}>
+              {signup ? "Sign in" : "Create an account"}
+            </a>
+          </p>
+        </form>
+      </section>
+
+      <div className="app" hidden={!user}>
+        <header className="topbar">
+          <div className="brand"><span className="dot" />Traffic Cop</div>
+          <div className="user"><a className="btn small" href="/admin">Admin</a><span>{user?.email}</span><button className="btn small" onClick={handleSignOut}>Sign out</button></div>
+        </header>
+
+        <aside className="panel left">
+          <h3>Directions</h3>
+          <label>From<input value={addresses.from} placeholder="Search or click the map" onChange={event => handleAddressChange("from", event.target.value)} /></label>
+          <label>To<input value={addresses.to} placeholder="Search or click the map" onChange={event => handleAddressChange("to", event.target.value)} /></label>
+          <div className="row">
+            <button className="btn primary" onClick={handleGetDirections} disabled={routeLoading}>{routeLoading ? "Finding route…" : "Get directions"}</button>
+            <button className="btn" onClick={handleSwap} title="Swap" aria-label="Swap start and destination">⇄</button>
+          </div>
+
+          <h3>Live road traffic</h3>
+          <label className="check"><input type="checkbox" checked={showLiveRoads} onChange={event => setShowLiveRoads(event.target.checked)} />Show congestion colors</label>
+          <p className="muted small-t">
+            {roadCount.toLocaleString()} road segments in view. {roadTrafficMode === "simulated"
+              ? "Demo vehicle counts are estimated by city section; assigned trips add live counts."
+              : "Colors update as active trips change."}
+          </p>
+
+          <h3>Trip history</h3>
+          <ul className="history">
+            {history.length === 0
+              ? <li className="muted">No routes yet. Your assigned routes appear here.</li>
+              : history.map((trip, index) => (
+                <li key={`${trip.createdAt || "trip"}-${index}`} onClick={() => handleHistorySelect(trip)}>
+                  {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min
+                </li>
+              ))}
+          </ul>
+        </aside>
+
+        <main className={`map-wrap${mapExpanded ? " expanded" : ""}`} id="map-wrap">
+          <div id="map" ref={mapElementRef} />
+          <button className="btn map-btn" onClick={() => setMapExpanded(value => !value)} aria-label={mapExpanded ? "Exit full map" : "Enlarge map"}>
+            {mapExpanded ? "Exit full map" : "Enlarge map"}
+          </button>
+          <div className={`toast${toast ? " show" : ""}`} role="status">{toast}</div>
+        </main>
+
+        <aside className="panel right">
+          <h3>Route options</h3>
+          <div className="routes">
+            {routeError && <div className="route-message route-error"><b>Route request failed</b><p>{routeError}</p></div>}
+            {routeInfo.length === 0
+              ? <p className="muted">Choose a start and destination to request a route. Traffic colors appear near the route.</p>
+              : <>
+                {routeInfo.map((info, index) => (
+                  <div
+                    className={`route${index === activeIndex ? " active" : ""}`}
+                    key={`${info.route.distance}-${index}`}
+                    style={{ borderLeftColor: COLORS[index % COLORS.length] }}
+                    onClick={() => setActiveIndex(index)}
+                  >
+                    <b>{index === 0 ? "Best traffic match · " : `Alternative ${index} · `}{Math.round(info.route.duration / 60)} min · {(info.route.distance / 1000).toFixed(1)} km</b>
+                    <small>{index === 0 ? "Recommended using current traffic and capacity." : "Click to preview this alternative."}</small>
+                  </div>
+                ))}
+                {routeNotice && <div className="route-message">
+                  <b>{routeNotice.message}</b>
+                  <p>{routeNotice.reason}</p>
+                  {routeNotice.eta_minutes > routeNotice.fastest_eta_minutes && <small>Uncongested fastest estimate: {routeNotice.fastest_eta_minutes} min.</small>}
+                </div>}
+                <p className="muted small-t">The recommended route is recorded in trip history. Select another option to preview its path.</p>
+              </>
+            }
+          </div>
+          <h3>Rolling equity</h3>
+          <p className="muted">Detour credits earned in the last 30 days</p>
+          <p className="score">{equity}</p>
+          <p className="muted small-t">Longer system-balancing routes earn credits that remain in your rolling score for 30 days.</p>
+        </aside>
+      </div>
+    </>
+  );
+}

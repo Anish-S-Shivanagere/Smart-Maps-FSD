@@ -68,11 +68,39 @@ a{color:var(--paint)}
 .history li{padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);margin-bottom:6px;cursor:pointer;font-size:12px;background:var(--asphalt)}
 .history li:hover{border-color:var(--paint)}
 .score{font-size:44px;font-weight:800;margin:0;color:var(--go)}
+.route-message{margin:10px 0;padding:12px;border:1px solid var(--line);border-left:4px solid var(--paint);border-radius:var(--r);background:var(--asphalt);line-height:1.5}
+.route-message p{margin:6px 0;color:var(--mute)}
+.route-message small{color:var(--mute)}
+.route-message.route-error{border-left-color:var(--stop)}
+.route-message.route-error p{color:var(--stop)}
+
+/* admin */
+.admin-page{min-height:100%;padding:24px;background:var(--ink)}
+.admin-header{display:flex;justify-content:space-between;align-items:center;max-width:1320px;margin:0 auto 24px}
+.admin-header .brand{text-decoration:none;color:var(--chalk)}
+.admin-card{max-width:1320px;margin:0 auto;padding:24px;border:1px solid var(--line);border-radius:14px;background:var(--asphalt)}
+.admin-card.auth-card{max-width:440px;margin:8vh auto}
+.admin-card h1{font-size:28px;margin:0 0 8px}
+.eyebrow{margin:0 0 6px;color:var(--paint);font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.08em}
+.admin-title-row{display:flex;justify-content:space-between;align-items:flex-start;gap:18px}
+.admin-search{max-width:420px;margin:22px 0 12px}
+.admin-notice{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r);color:var(--paint)}
+.admin-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--r)}
+.admin-table{width:100%;border-collapse:collapse;min-width:760px}
+.admin-table th,.admin-table td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}
+.admin-table th{color:var(--paint);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.admin-table tr:last-child td{border-bottom:0}
+.admin-table td input{min-width:110px;margin:0;padding:7px 8px}
+.admin-pagination{display:flex;justify-content:center;align-items:center;gap:14px;margin-top:16px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 
 @media(max-width:900px){
   .auth{grid-template-columns:1fr}.auth-hero{border-right:0;border-bottom:4px dashed var(--paint);padding:40px 24px}
   .app{grid-template-columns:1fr;grid-template-rows:52px auto 60vh auto;height:auto}
   .map-wrap{min-height:60vh}
+  .admin-page{padding:14px}
+  .admin-card{padding:16px}
+  .admin-title-row{flex-direction:column}
 }
 @media(prefers-reduced-motion:reduce){.auth-hero path{animation:none;stroke-dashoffset:0}}
 

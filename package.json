@@ -1,21 +1,12 @@
 {
-  "name": "smart-maps-traffic-cop",
+  "name": "smart-maps-fsd",
   "private": true,
-  "version": "1.0.0",
-  "type": "module",
+  "workspaces": [
+    "FRONTEND"
+  ],
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "firebase": "^12.5.0",
-    "leaflet": "^1.9.4",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
-  },
-  "devDependencies": {
-    "@vitejs/plugin-react": "^5.0.4",
-    "vite": "^7.1.12"
+    "dev": "npm run dev --workspace=smart-maps-traffic-cop",
+    "build": "npm run build --workspace=smart-maps-traffic-cop",
+    "preview": "npm run preview --workspace=smart-maps-traffic-cop"
   }
 }
