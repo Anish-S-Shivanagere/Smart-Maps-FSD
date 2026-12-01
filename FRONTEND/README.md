@@ -8,9 +8,11 @@ React and Vite application with Firebase Authentication, Supabase trip history a
 2. From this directory, install dependencies with npm install.
 3. Start Vite with npm run dev.
 
-Enable Email/Password and Google providers in Firebase Authentication. Add the Firebase project as a Third-Party Auth integration in Supabase Authentication settings, then apply both SQL migrations in the repository's supabase/migrations directory before using roads, trip history, equity, and admin controls. The Firebase project ID used by this app is smart-maps-fsd.
+Enable Email/Password and Google providers in Firebase Authentication. Add the Firebase project as a Third-Party Auth integration in Supabase Authentication settings, then apply all SQL migrations in the repository's `supabase/migrations` directory before using roads, trip history, equity, and admin controls. The Firebase project ID used by this app is `smart-maps-fsd`.
 
 Vite exposes variables prefixed with VITE_ to browser code. The Firebase web config and Supabase anon key are public; use Row Level Security for database access and never put a service_role key in this directory.
+
+TomTom traffic is fetched by the FastAPI backend using the key from `BACKEND/.env`; do not add the TomTom key to this frontend's environment. The map displays matching TomTom flow samples returned by `/api/roads`.
 
 ## Project layout
 

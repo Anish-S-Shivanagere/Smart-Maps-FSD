@@ -95,6 +95,7 @@ export default function App() {
   const [routeLoading, setRouteLoading] = useState(false);
   const [roadCount, setRoadCount] = useState(0);
   const [roadTrafficMode, setRoadTrafficMode] = useState("live");
+  const [roadTrafficUpdatedAt, setRoadTrafficUpdatedAt] = useState(null);
   const [roadFeatures, setRoadFeatures] = useState([]);
   const [routes, setRoutes] = useState([]);
   const [routeNotice, setRouteNotice] = useState(null);
@@ -240,6 +241,7 @@ export default function App() {
           setRoadFeatures(geojson.features);
           setRoadCount(geojson.features.length);
           setRoadTrafficMode(geojson.traffic_mode || "live");
+          setRoadTrafficUpdatedAt(geojson.traffic_updated_at || null);
         } catch (error) {
           if (!disposed) showToast(error.message || "Could not load road traffic.");
         }
@@ -279,6 +281,7 @@ export default function App() {
       setRoadCount(0);
       setRoadFeatures([]);
       setRoadTrafficMode("live");
+      setRoadTrafficUpdatedAt(null);
       setRoutes([]);
       setRouteNotice(null);
     };
@@ -491,9 +494,13 @@ export default function App() {
           <h3>Live road traffic</h3>
           <label className="check"><input type="checkbox" checked={showLiveRoads} onChange={event => setShowLiveRoads(event.target.checked)} />Show congestion colors</label>
           <p className="muted small-t">
-            {roadCount.toLocaleString()} road segments in view. {roadTrafficMode === "simulated"
-              ? "Demo vehicle counts are estimated by city section; assigned trips add live counts."
-              : "Colors update as active trips change."}
+            {roadCount.toLocaleString()} road segments in view. {roadTrafficMode === "tomtom"
+              ? `TomTom live flow samples; latest sync ${roadTrafficUpdatedAt ? new Date(roadTrafficUpdatedAt).toLocaleTimeString() : "just now"}.`
+              : roadTrafficMode === "simulated"
+                ? "Demo vehicle pressure is estimated by city section; assigned trips add live counts."
+                : roadTrafficMode === "tomtom_pending"
+                  ? "TomTom is configured; waiting for a valid traffic sample."
+                  : "TomTom traffic is unavailable; showing app-assigned vehicle counts only."}
           </p>
 
           <h3>Trip history</h3>

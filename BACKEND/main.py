@@ -25,6 +25,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
+from tomtom_sync import (
+    BENGALURU_CHECKPOINTS,
+    TomTomSyncResult,
+    expire_stale_tomtom_rows,
+    sync_tomtom_batch,
+)
 
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -32,6 +38,7 @@ load_dotenv(BACKEND_DIR / ".env")
 
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
 DATABASE_URL = os.getenv("SUPABASE_DB_URL", "").strip()
+TOMTOM_API_KEY = os.getenv("TOMTOM_API_KEY", "").strip()
 FRONTEND_ORIGINS = [
     origin.strip()
     for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
@@ -39,7 +46,13 @@ FRONTEND_ORIGINS = [
 ]
 EQUITY_WINDOW_DAYS = 30
 LONGITUDE_SCALE = math.cos(math.radians(13.0))
-SIMULATE_TRAFFIC = os.getenv("SIMULATE_TRAFFIC", "true").strip().lower() in {"1", "true", "yes", "on"}
+SIMULATE_TRAFFIC = (
+    not TOMTOM_API_KEY
+    and os.getenv("SIMULATE_TRAFFIC", "true").strip().lower() in {"1", "true", "yes", "on"}
+)
+TOMTOM_SYNC_INTERVAL_SECONDS = max(60, int(os.getenv("TOMTOM_SYNC_INTERVAL_SECONDS", "900")))
+TOMTOM_BATCH_SIZE = max(1, min(15, int(os.getenv("TOMTOM_BATCH_SIZE", "5"))))
+TOMTOM_STALE_AFTER_MINUTES = max(30, int(os.getenv("TOMTOM_STALE_AFTER_MINUTES", "120")))
 TRAFFIC_ZONE_PRESSURE = {
     "central": 1.0,
     "east": 0.82,
@@ -61,6 +74,7 @@ segment_lookup: dict[int, tuple[int, int]] = {}
 segment_simulated_ratio: dict[int, float] = {}
 weak_component_by_node: dict[int, int] = {}
 graph_lock = RLock()
+last_tomtom_sync_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -194,7 +208,8 @@ def require_pool() -> ConnectionPool:
 
 
 def load_graph() -> None:
-    global graph, node_coords, node_ids, node_tree, segment_lookup, segment_simulated_ratio, weak_component_by_node
+    global graph, node_coords, node_ids, node_tree, segment_lookup, segment_simulated_ratio
+    global weak_component_by_node, last_tomtom_sync_at
     db_pool = require_pool()
     next_graph = nx.MultiDiGraph()
     next_node_coords: dict[int, tuple[float, float]] = {}
@@ -206,6 +221,9 @@ def load_graph() -> None:
         rows = connection.execute(
             """
             SELECT id, u, v, base_time_sec, length_m, capacity, active_vehicles, highway,
+                   tomtom_vehicles, user_vehicles, tomtom_congestion_ratio,
+                   tomtom_current_speed,
+                   tomtom_free_flow_speed, tomtom_confidence, last_tomtom_sync,
                    ST_AsGeoJSON(geom)::json AS geojson,
                    ST_X(ST_StartPoint(geom)) AS u_lon,
                    ST_Y(ST_StartPoint(geom)) AS u_lat,
@@ -233,6 +251,7 @@ def load_graph() -> None:
         traffic_ratio = simulated_traffic_ratio(segment_id, geometry, str(row["highway"] or ""))
         simulated_active = round(capacity * traffic_ratio)
         active = live_active + simulated_active
+        segment_sync = row["last_tomtom_sync"]
         next_simulated_ratio[segment_id] = traffic_ratio
         next_graph.add_edge(
             start_node,
@@ -246,6 +265,13 @@ def load_graph() -> None:
             live_active=live_active,
             simulated_active=simulated_active,
             simulated_ratio=traffic_ratio,
+            tomtom_vehicles=max(int(row["tomtom_vehicles"]), 0),
+            user_vehicles=max(int(row["user_vehicles"]), 0),
+            tomtom_congestion_ratio=row["tomtom_congestion_ratio"],
+            tomtom_current_speed=row["tomtom_current_speed"],
+            tomtom_free_flow_speed=row["tomtom_free_flow_speed"],
+            tomtom_confidence=row["tomtom_confidence"],
+            last_tomtom_sync=segment_sync,
             weight=bpr_cost(base_time, active, capacity),
             geometry=geometry,
         )
@@ -265,6 +291,10 @@ def load_graph() -> None:
         segment_lookup = next_segment_lookup
         segment_simulated_ratio = next_simulated_ratio
         weak_component_by_node = next_weak_components
+        last_tomtom_sync_at = max(
+            (row["last_tomtom_sync"] for row in rows if row["last_tomtom_sync"] is not None),
+            default=None,
+        )
     logger.info("Loaded %s road segments across %s nodes", graph.number_of_edges(), graph.number_of_nodes())
 
 
@@ -376,6 +406,20 @@ def apply_traffic_rows(rows: list[dict[str, Any]]) -> None:
             edge = graph[endpoints[0]][endpoints[1]][segment_id]
             edge["live_active"] = max(int(row["active_vehicles"]), 0)
             edge["capacity"] = max(int(row["capacity"]), 1)
+            if "tomtom_vehicles" in row:
+                edge["tomtom_vehicles"] = max(int(row["tomtom_vehicles"]), 0)
+            if "user_vehicles" in row:
+                edge["user_vehicles"] = max(int(row["user_vehicles"]), 0)
+            if "tomtom_congestion_ratio" in row:
+                edge["tomtom_congestion_ratio"] = row["tomtom_congestion_ratio"]
+            if "tomtom_current_speed" in row:
+                edge["tomtom_current_speed"] = row["tomtom_current_speed"]
+            if "tomtom_free_flow_speed" in row:
+                edge["tomtom_free_flow_speed"] = row["tomtom_free_flow_speed"]
+            if "tomtom_confidence" in row:
+                edge["tomtom_confidence"] = row["tomtom_confidence"]
+            if "last_tomtom_sync" in row:
+                edge["last_tomtom_sync"] = row["last_tomtom_sync"]
             edge["simulated_active"] = round(edge["capacity"] * edge["simulated_ratio"])
             edge["active"] = edge["live_active"] + edge["simulated_active"]
             edge["weight"] = bpr_cost(edge["base_time"], edge["active"], edge["capacity"])
@@ -400,14 +444,20 @@ def expire_due_trips() -> None:
             changed_rows = connection.execute(
                 """
                 UPDATE public.road_segments AS roads
-                SET active_vehicles = GREATEST(roads.active_vehicles - counts.decrement_by, 0)
+                SET user_vehicles = GREATEST(roads.user_vehicles - counts.decrement_by, 0),
+                    active_vehicles = roads.tomtom_vehicles
+                      + GREATEST(roads.user_vehicles - counts.decrement_by, 0)
                 FROM (
                   SELECT segment_id, COUNT(*)::INTEGER AS decrement_by
                   FROM unnest(%s::BIGINT[]) AS items(segment_id)
                   GROUP BY segment_id
                 ) AS counts
                 WHERE roads.id = counts.segment_id
-                RETURNING roads.id, roads.capacity, roads.active_vehicles
+                RETURNING roads.id, roads.capacity, roads.active_vehicles,
+                          roads.tomtom_vehicles, roads.user_vehicles,
+                          roads.tomtom_congestion_ratio, roads.tomtom_current_speed,
+                          roads.tomtom_free_flow_speed, roads.tomtom_confidence,
+                          roads.last_tomtom_sync
                 """,
                 (segment_ids,),
             ).fetchall()
@@ -427,6 +477,55 @@ async def expiration_worker() -> None:
         await asyncio.sleep(15)
 
 
+def current_traffic_mode() -> str:
+    if SIMULATE_TRAFFIC:
+        return "simulated"
+    if not TOMTOM_API_KEY:
+        return "unavailable"
+    if last_tomtom_sync_at is not None:
+        age = datetime.now(timezone.utc) - last_tomtom_sync_at
+        if age <= timedelta(minutes=TOMTOM_STALE_AFTER_MINUTES):
+            return "tomtom"
+    return "tomtom_pending"
+
+
+async def tomtom_traffic_worker() -> None:
+    global last_tomtom_sync_at
+    batch_count = math.ceil(len(BENGALURU_CHECKPOINTS) / TOMTOM_BATCH_SIZE)
+    batch_index = int(datetime.now(timezone.utc).timestamp() // TOMTOM_SYNC_INTERVAL_SECONDS) % batch_count
+
+    while True:
+        try:
+            db_pool = require_pool()
+            result: TomTomSyncResult = await asyncio.to_thread(
+                sync_tomtom_batch,
+                db_pool,
+                TOMTOM_API_KEY,
+                batch_index * TOMTOM_BATCH_SIZE,
+                TOMTOM_BATCH_SIZE,
+            )
+            if result.updated_rows:
+                apply_traffic_rows(result.updated_rows)
+            if result.latest_sync_at is not None:
+                last_tomtom_sync_at = result.latest_sync_at
+
+            stale_rows = await asyncio.to_thread(
+                expire_stale_tomtom_rows,
+                db_pool,
+                TOMTOM_STALE_AFTER_MINUTES,
+            )
+            if stale_rows:
+                apply_traffic_rows(stale_rows)
+                logger.info("Cleared %s stale TomTom road samples", len(stale_rows))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("TomTom traffic sync failed; the next scheduled batch will retry")
+
+        batch_index = (batch_index + 1) % batch_count
+        await asyncio.sleep(TOMTOM_SYNC_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global pool
@@ -443,15 +542,19 @@ async def lifespan(_app: FastAPI):
         open=True,
     )
     await asyncio.to_thread(load_graph)
-    worker = asyncio.create_task(expiration_worker())
+    workers = [asyncio.create_task(expiration_worker())]
+    if TOMTOM_API_KEY:
+        workers.append(asyncio.create_task(tomtom_traffic_worker()))
+    elif SIMULATE_TRAFFIC:
+        logger.info("TOMTOM_API_KEY is not configured; using demo traffic estimates")
+    else:
+        logger.info("TOMTOM_API_KEY is not configured; live traffic overlay is unavailable")
     try:
         yield
     finally:
-        worker.cancel()
-        try:
-            await worker
-        except asyncio.CancelledError:
-            pass
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         pool.close()
         pool = None
 
@@ -549,6 +652,8 @@ async def health_check() -> dict[str, Any]:
         "status": "ok",
         "road_segments": graph.number_of_edges(),
         "nodes": graph.number_of_nodes(),
+        "traffic_mode": current_traffic_mode(),
+        "tomtom_last_sync": last_tomtom_sync_at.isoformat() if last_tomtom_sync_at else None,
     }
 
 
@@ -573,6 +678,9 @@ def get_roads(
         rows = connection.execute(
             """
             SELECT id, osm_id, name, highway, capacity, active_vehicles,
+                   tomtom_vehicles, user_vehicles, tomtom_congestion_ratio,
+                   tomtom_current_speed,
+                   tomtom_free_flow_speed, tomtom_confidence, last_tomtom_sync,
                    ST_AsGeoJSON(geom)::json AS geometry
             FROM public.road_segments
             WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
@@ -597,12 +705,21 @@ def get_roads(
                     "active_vehicles": int(row["active_vehicles"]) + round(
                         max(int(row["capacity"]), 1) * segment_simulated_ratio.get(int(row["id"]), 0.0)
                     ),
+                    "tomtom_vehicles": int(row["tomtom_vehicles"]),
+                    "user_vehicles": int(row["user_vehicles"]),
+                    "tomtom_congestion_ratio": row["tomtom_congestion_ratio"],
+                    "tomtom_current_speed": row["tomtom_current_speed"],
+                    "tomtom_free_flow_speed": row["tomtom_free_flow_speed"],
+                    "tomtom_confidence": row["tomtom_confidence"],
+                    "last_tomtom_sync": row["last_tomtom_sync"].isoformat()
+                    if row["last_tomtom_sync"] else None,
                 },
                 "geometry": row["geometry"],
             }
             for row in rows
         ],
-        "traffic_mode": "simulated" if SIMULATE_TRAFFIC else "live",
+        "traffic_mode": current_traffic_mode(),
+        "traffic_updated_at": last_tomtom_sync_at.isoformat() if last_tomtom_sync_at else None,
     }
 
 
@@ -617,11 +734,15 @@ def update_road_capacity(
             row = connection.execute(
                 """
                 UPDATE public.road_segments
-                SET capacity = %s
+                SET capacity = %s,
+                    tomtom_vehicles = ROUND(%s * COALESCE(tomtom_congestion_ratio, 0))::INTEGER,
+                    active_vehicles = ROUND(%s * COALESCE(tomtom_congestion_ratio, 0))::INTEGER
+                      + user_vehicles
                 WHERE id = %s
-                RETURNING id, capacity, active_vehicles
+                RETURNING id, capacity, active_vehicles, tomtom_vehicles, user_vehicles,
+                          tomtom_congestion_ratio
                 """,
-                (request.capacity, segment_id),
+                (request.capacity, request.capacity, request.capacity, segment_id),
             ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Road segment not found.")
@@ -730,16 +851,21 @@ def get_and_update_route(
 
         extra_ratio = max(0.0, eta_seconds / max(fastest_eta_seconds, 1.0) - 1.0)
         equity_delta = round(min(5.0, extra_ratio * 10), 2)
+        traffic_mode = current_traffic_mode()
+        if traffic_mode == "tomtom":
+            traffic_source = "TomTom traffic samples and active app trips"
+        elif traffic_mode == "simulated":
+            traffic_source = "Estimated section traffic"
+        else:
+            traffic_source = "Stored road traffic"
         if eta_seconds > fastest_eta_seconds + 0.5:
             percent_longer = round(extra_ratio * 100)
-            traffic_source = "Estimated section traffic" if SIMULATE_TRAFFIC else "Live vehicle counts"
             reason = (
                 f"{traffic_source} and road capacities favor spreading traffic over alternate roads; "
                 f"this route is about {percent_longer}% longer than the uncongested fastest path."
             )
             message = "This recommendation balances travel time with the busiest road sections."
         else:
-            traffic_source = "Estimated section traffic" if SIMULATE_TRAFFIC else "Live vehicle counts"
             reason = f"{traffic_source} and road capacities make this the lowest-cost route."
             message = "This is the best route under the current traffic conditions."
 
@@ -749,9 +875,13 @@ def get_and_update_route(
                 updated_rows = connection.execute(
                     """
                     UPDATE public.road_segments
-                    SET active_vehicles = active_vehicles + 1
+                    SET user_vehicles = user_vehicles + 1,
+                        active_vehicles = tomtom_vehicles + user_vehicles + 1
                     WHERE id = ANY(%s::BIGINT[])
-                    RETURNING id, capacity, active_vehicles
+                    RETURNING id, capacity, active_vehicles, tomtom_vehicles,
+                              user_vehicles, tomtom_congestion_ratio,
+                              tomtom_current_speed, tomtom_free_flow_speed,
+                              tomtom_confidence, last_tomtom_sync
                     """,
                     (segment_ids,),
                 ).fetchall()

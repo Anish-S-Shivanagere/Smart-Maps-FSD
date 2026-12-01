@@ -2,15 +2,15 @@
 
 ## Python setup
 
-Install the backend dependencies into the system Python 3.14 interpreter used by VS Code:
+Install backend dependencies into the system Python 3.14 interpreter used by VS Code:
 
 ```powershell
 py -3.14 -m pip install --user -r requirements.txt
 ```
 
-Use `py -3.14` for the importer and API commands below so they use the same interpreter. The packages are installed in that interpreter's user site-packages, not `BACKEND/venv`.
+Use `py -3.14` for the importer and API commands below. This uses Python's user site-packages, not `BACKEND/venv`.
 
-Copy `.env.example` to `.env` and set `FIREBASE_PROJECT_ID` and `SUPABASE_DB_URL`. Apply both SQL migrations in `../supabase/migrations` from the Supabase SQL Editor first. The GeoPackage importer and API need a PostgreSQL connection string (`SUPABASE_DB_URL`); keep the database password in this ignored `.env` file and URL-encode reserved characters in it. For an IPv4 network, copy the Session pooler URL from Supabase **Connect**, including its exact pooler host and username.
+Copy `.env.example` to `.env` and set `FIREBASE_PROJECT_ID`, `SUPABASE_DB_URL`, and `TOMTOM_API_KEY`. Apply all SQL migrations in `../supabase/migrations` in filename order from the Supabase SQL Editor first. Keep the database password and TomTom key in this ignored `.env` file. URL-encode reserved characters in the database password. For an IPv4 network, copy the Session pooler URL from Supabase **Connect**, including its exact pooler host and username.
 
 ## GeoPackage import
 
@@ -26,21 +26,35 @@ Preview the prepared directed road rows without connecting to Supabase:
 py -3.14 scripts/import_gpkg.py --dry-run
 ```
 
-After applying the migration and filling `SUPABASE_DB_URL`, run the import once with:
+After applying the migrations and filling `SUPABASE_DB_URL`, run the import once:
 
 ```powershell
 py -3.14 scripts/import_gpkg.py
 ```
 
-The script skips an already populated `public.road_segments` table to avoid duplicate imports. Pass `--force` only when you intend to replace its existing rows.
+The script skips an already populated `public.road_segments` table to avoid duplicate imports. Pass `--force` only when you intend to replace its existing rows. Restart FastAPI after a full re-import because it loads the road graph into memory at startup.
+
+## TomTom traffic
+
+The API calls TomTom's Flow Segment Data service using the key from `BACKEND/.env`; the key is never returned to the browser. TomTom provides current speed, free-flow speed, confidence, and the geometry of the nearby traffic segment. The backend matches that geometry to major road segments, derives a capacity-scaled traffic pressure from the speed deficit, stores the TomTom baseline separately from user-booked trips, and updates the in-memory route weights. `tomtom_vehicles` is an equivalent load for the BPR model, not a measured number of vehicles.
+
+The default schedule samples five checkpoints every 15 minutes and rotates through all fifteen checkpoints, refreshing each about every 45 minutes. This uses about 14,400 requests over 30 days. TomTom's [pricing page](https://docs.tomtom.com/pricing) currently lists 20,000 free monthly requests for Flow Segment Data; confirm the quota for your key before changing `TOMTOM_BATCH_SIZE` or `TOMTOM_SYNC_INTERVAL_SECONDS`. If a sample has not refreshed for two hours, its TomTom baseline is cleared while active app trips are preserved.
+
+If `TOMTOM_API_KEY` is empty, demo estimates are used only when `SIMULATE_TRAFFIC=true`. When the key is present, TomTom traffic takes priority and demo traffic is disabled.
 
 ## FastAPI
 
-Start the API from this directory with `py -3.14 -m uvicorn main:app --reload` after the road import. Configure `SUPABASE_DB_URL` and `FIREBASE_PROJECT_ID` first. The API verifies Firebase ID tokens against Google's public signing keys, so it does not need a Firebase service account key. The API loads the network into memory at startup, so restart it after a full road-data re-import.
+After importing road data, start the API from this directory:
 
-- `GET /health` reports loaded network size.
-- `GET /api/roads?west=...&south=...&east=...&north=...` returns visible roads as GeoJSON.
-- `POST /api/route` accepts start/end longitude and latitude, computes a BPR-weighted route, records the trip and rolling equity, increments road counts, and inserts an expiration record.
+```powershell
+py -3.14 -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Configure `SUPABASE_DB_URL`, `FIREBASE_PROJECT_ID`, and `TOMTOM_API_KEY` first. The API verifies Firebase ID tokens against Google's public signing keys, so it does not need a Firebase service-account key. `GET /health` reports traffic mode and the latest successful TomTom sync.
+
+- `GET /health` reports loaded network size and traffic source.
+- `GET /api/roads?west=...&south=...&east=...&north=...` returns visible road segments and their traffic properties as GeoJSON.
+- `POST /api/route` computes BPR-weighted route options, stores the trip and rolling equity, increments user vehicle counts, and creates an expiration record.
 - `GET /api/auth/me` verifies the signed-in Firebase user.
 
-All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker while using the in-memory NetworkX routing graph; the database remains the source of truth for road counts and trip expiration.
+All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker while using the in-memory NetworkX graph. The database remains the source of truth for TomTom baseline counts, user trip counts, and trip expiration.
