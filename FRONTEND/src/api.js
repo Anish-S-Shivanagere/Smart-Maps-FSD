@@ -2,6 +2,8 @@ import { supabase } from "./supabase.js";
 import { auth } from "./firebase.js";
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const DEFAULT_API_TIMEOUT_MS = 30000;
+const COLD_START_API_TIMEOUT_MS = 120000;
 const NOMINATIM_MIN_INTERVAL_MS = 1100;
 const geocodeCache = new Map();
 let lastNominatimRequestAt = 0;
@@ -16,12 +18,19 @@ async function authHeaders() {
 async function requestJson(url, options = {}) {
   let response;
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs || 20000);
+  const timeout = window.setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
+  );
   const { timeoutMs: _timeoutMs, ...fetchOptions } = options;
   try {
     response = await fetch(url, { ...fetchOptions, signal: controller.signal });
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("The routing API timed out. Check that the backend is running and try again.");
+    if (error.name === "AbortError") {
+      throw new Error(
+        "The backend is taking longer than expected. Render's free service may be waking from sleep, or this route may need more time. Please wait briefly and try again.",
+      );
+    }
     if (error instanceof TypeError) {
       const apiOrigin = new URL(url).origin;
       throw new Error(
@@ -51,6 +60,7 @@ export async function fetchRoutes(from, to, addresses = {}) {
       from_address: addresses.from || "",
       to_address: addresses.to || "",
     }),
+    timeoutMs: COLD_START_API_TIMEOUT_MS,
   });
 
   const toRoute = candidate => ({
@@ -82,7 +92,10 @@ export async function loadRoads(bounds) {
     east: String(bounds.east),
     north: String(bounds.north),
   });
-  return requestJson(`${apiBaseUrl}/api/roads?${params}`, { headers });
+  return requestJson(`${apiBaseUrl}/api/roads?${params}`, {
+    headers,
+    timeoutMs: COLD_START_API_TIMEOUT_MS,
+  });
 }
 
 export async function updateRoadCapacity(segmentId, capacity) {
@@ -185,7 +198,7 @@ export async function getTrips(userId) {
     .select("id,from_address,to_address,start_lon,start_lat,end_lon,end_lat,distance_m,eta_seconds,route_rank,reason,message,created_at")
     .eq("user_id", userId)
     .order("created_at", { ascending: false })
-    .limit(20);
+    .limit(10);
 
   if (error) throw error;
   return data.map(row => ({

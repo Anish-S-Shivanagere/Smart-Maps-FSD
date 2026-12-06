@@ -54,13 +54,13 @@ Configure `SUPABASE_DB_URL`, `FIREBASE_PROJECT_ID`, and `TOMTOM_API_KEY` first. 
 
 - `GET /health` reports loaded network size and traffic source.
 - `GET /api/roads?west=...&south=...&east=...&north=...` returns visible road segments and their traffic properties as GeoJSON.
-- `POST /api/route` computes up to three BPR-weighted route options. Users with a rolling equity score above 5 get the shortest route; users at 5 or below get the second-fastest route when average utilization on the shortest route reaches 75%. It creates an active-trip record for the assigned path and returns per-route equity deltas (`-1` or `-2`, `+1`, `+3`). History and equity are updated when navigation ends.
-- `POST /api/navigation/end` completes the authenticated user's route quote, releases its active vehicle counts, records the assigned route and its equity change, and refreshes the rolling equity total.
+- `POST /api/route` computes up to three BPR-weighted route options and reports each route's average and peak capacity use separately. If the quickest route's average capacity use is above 50% and another option exists, the second-fastest route is assigned to spread traffic. It creates an active-trip record for the assigned path and returns per-route equity deltas (`-1` or `-2`, `+1`, `+3`). History and equity are updated when navigation ends.
+- `POST /api/navigation/end` completes the authenticated user's route quote, releases its active vehicle counts, records the assigned route and its equity change, keeps a compact daily score ledger for the rolling 30-day total, and retains the ten most recent trip details per user. Rolling equity is floored at zero.
 - `GET /api/auth/me` verifies the signed-in Firebase user.
 
 All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker with the in-memory compact road adjacency graph. Startup streams lightweight road fields from Postgres; route geometry is fetched only for the candidate routes. The database remains the source of truth for TomTom baseline counts, user trip counts, and trip expiration.
 
-Apply `supabase/migrations/20261202110000_equity_routed_navigation.sql` before starting this version. It adds route ranks to trip history and the short-lived route-quote table used to safely complete navigation.
+Apply all Supabase migrations in filename order before starting this version. The latest migration adds per-route load reporting, a 50% load-balancing assignment threshold, a zero floor for rolling equity, and ten-trip history retention.
 
 ## Hosting
 

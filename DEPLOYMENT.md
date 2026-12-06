@@ -16,6 +16,8 @@ The frontend is a Vite static site for Vercel. The FastAPI backend is a Python w
 
 The import populates `public.road_segments`. Render reads those rows when the API starts, so the GeoPackage does not need to be uploaded to Render. Supabase Storage is suitable for keeping a copy of the original file; the app routes from the imported PostGIS rows. For a large Storage upload, Supabase recommends resumable uploads for files over 6 MB.
 
+The latest migration also prunes each user's stored trip details to ten. It first backfills daily equity totals, so the 30-day score remains available after older trip details are removed.
+
 ## 2. Deploy the backend to Render
 
 Commit and push the repository, then in Render choose **New > Blueprint** and connect the repository. Render will read the root `render.yaml`, set `BACKEND` as the service root, install the Python requirements, run Uvicorn, and use `/health` for its health check.

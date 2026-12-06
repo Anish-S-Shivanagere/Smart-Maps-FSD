@@ -106,6 +106,7 @@ export default function App() {
   const [activeQuoteId, setActiveQuoteId] = useState(null);
   const [navigationEnding, setNavigationEnding] = useState(false);
   const [history, setHistory] = useState([]);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [equity, setEquityValue] = useState(0);
   const [toast, setToast] = useState("");
   const [mapExpanded, setMapExpanded] = useState(false);
@@ -153,6 +154,7 @@ export default function App() {
   useEffect(() => observeAuthState(setUser), []);
 
   useEffect(() => {
+    setHistoryExpanded(false);
     if (user?.id) {
       setRoutes([]);
       setRouteNotice(null);
@@ -559,12 +561,15 @@ export default function App() {
           <ul className="history">
             {history.length === 0
               ? <li className="muted">No routes yet. Your assigned routes appear here.</li>
-              : history.map((trip, index) => (
+              : history.slice(0, historyExpanded ? 10 : 3).map((trip, index) => (
                 <li key={`${trip.createdAt || "trip"}-${index}`} onClick={() => !activeQuoteId && handleHistorySelect(trip)} aria-disabled={!!activeQuoteId}>
                   {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min · {trip.routeRank === 3 ? "3rd" : trip.routeRank === 2 ? "2nd" : "shortest"}
                 </li>
               ))}
           </ul>
+          {history.length > 3 && <button className="btn history-toggle" aria-expanded={historyExpanded} onClick={() => setHistoryExpanded(value => !value)}>
+            {historyExpanded ? "Show less" : `Show more (${history.length - 3})`}
+          </button>}
         </aside>
 
         <main className={`map-wrap${mapExpanded ? " expanded" : ""}`} id="map-wrap">
@@ -591,8 +596,13 @@ export default function App() {
                   >
                     <b>{index === 0 ? "Shortest route · " : `${index + 1}${index === 1 ? "nd" : "rd"}-fastest · `}{Math.round(info.route.duration / 60)} min · {(info.route.distance / 1000).toFixed(1)} km</b>
                     <small>{index === recommendedIndex
-                      ? routeNotice?.assignment_reason || "This is the best route for you based on your equity score."
-                      : "Alternative route available if main roads fill up. Click to preview."}</small>
+                      ? routeNotice?.assignment_reason || "This route is assigned based on its current road load."
+                      : "Alternative route. Click to preview its load and travel time."}</small>
+                    <span className={`route-load${info.route.is_congested ? " congested" : ""}`}>
+                      Route average: {Math.round((info.route.average_utilization || 0) * 100)}%
+                      {` · peak road: ${Math.round((info.route.max_utilization || 0) * 100)}%`}
+                      {info.route.is_congested ? " · above 50% diversion threshold" : " · at or below 50% threshold"}
+                    </span>
                   </div>
                 ))}
                 {routeNotice && <div className="route-message">
@@ -606,7 +616,7 @@ export default function App() {
           </div>
           <h3>Rolling equity</h3>
           <p className="score">{equity}</p>
-          <p className="muted small-t">Your 30-day equity score is {equity}. Scores above 5 get priority on the shortest routes; scores of 5 or below may be routed to the second-best path when main roads are full.</p>
+          <p className="muted small-t">Your 30-day equity score is {equity} and cannot go below zero. When the quickest route averages more than 50% capacity use, the second-fastest available route is assigned to spread traffic.</p>
         </aside>
       </div>
     </>
