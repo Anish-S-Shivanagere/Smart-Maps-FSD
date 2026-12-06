@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from uuid import UUID
 
 import networkx as nx
 from google.auth.exceptions import GoogleAuthError
@@ -24,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 from tomtom_sync import (
     BENGALURU_CHECKPOINTS,
@@ -45,6 +47,7 @@ FRONTEND_ORIGINS = [
     if origin.strip()
 ]
 EQUITY_WINDOW_DAYS = 30
+ROUTE1_CONGESTION_THRESHOLD = 0.75
 LONGITUDE_SCALE = math.cos(math.radians(13.0))
 SIMULATE_TRAFFIC = (
     not TOMTOM_API_KEY
@@ -429,6 +432,9 @@ def expire_due_trips() -> None:
     db_pool = require_pool()
     with db_pool.connection() as connection:
         with connection.transaction():
+            connection.execute(
+                "DELETE FROM public.route_quotes WHERE created_at < NOW() - INTERVAL '7 days'"
+            )
             expired = connection.execute(
                 """
                 SELECT id, segment_ids
@@ -642,6 +648,10 @@ class RouteRequest(BaseModel):
     to_address: str = Field(default="", max_length=500)
 
 
+class EndNavigationRequest(BaseModel):
+    quote_id: UUID
+
+
 class RoadCapacityUpdate(BaseModel):
     capacity: int = Field(ge=1, le=100000)
 
@@ -660,6 +670,69 @@ async def health_check() -> dict[str, Any]:
 @app.get("/api/auth/me")
 async def current_user(user: dict[str, Any] = Depends(require_firebase_user)) -> dict[str, Any]:
     return {"id": user["id"], "email": user.get("email")}
+
+
+def rolling_equity_for_user(connection: Any, user_id: str) -> float:
+    row = connection.execute(
+        """
+        SELECT COALESCE(SUM(equity_delta), 0) AS rolling_score
+        FROM public.trip_history
+        WHERE user_id = %s
+          AND created_at >= NOW() - (%s * INTERVAL '1 day')
+        """,
+        (user_id, EQUITY_WINDOW_DAYS),
+    ).fetchone()
+    return float(row["rolling_score"] or 0)
+
+
+def route1_is_congested(route_options: list[dict[str, Any]]) -> bool:
+    if not route_options:
+        return False
+    return float(route_options[0].get("average_utilization", 0)) >= ROUTE1_CONGESTION_THRESHOLD
+
+
+def recommended_route_index(
+    rolling_score: float,
+    route_count: int,
+    route1_congested: bool,
+) -> int:
+    if route_count <= 1:
+        return 0
+    if rolling_score > 5 or not route1_congested:
+        # A connected route returned by the routing graph remains drivable. The
+        # graph's shortest available route is therefore the primary route.
+        return 0
+    return 1
+
+
+def equity_for_route_index(index: int, route_options: list[dict[str, Any]]) -> int:
+    return int(route_options[index]["equity_delta"])
+
+
+def route_assignment_reason(
+    rolling_score: float,
+    route_index: int,
+    route1_congested: bool,
+) -> str:
+    if route_index == 0:
+        if rolling_score > 5:
+            return "Assigned based on your high equity priority."
+        return "This is the best route for you based on your equity score."
+    if route_index == 1:
+        if rolling_score <= 5 and route1_congested:
+            return "The main road is full, so you are assigned this second-best route to save system time."
+        return "This second-best route helps share demand across the road network."
+    return "This alternative route helps share demand across the road network."
+
+
+def route_traffic_reason(route1_congested: bool, route_index: int, rolling_score: float) -> str:
+    if route1_congested and route_index == 1:
+        return "Traffic is heavy on the shortest route, so this alternative helps keep total travel time down."
+    if route1_congested and rolling_score > 5:
+        return "The shortest route is busy but still drivable; higher equity priority keeps it assigned to you."
+    if route1_congested:
+        return "The shortest route is congested; traffic and capacity are being balanced across alternatives."
+    return "The shortest route is below the congestion threshold and remains the quickest option."
 
 
 @app.get("/api/roads")
@@ -829,49 +902,59 @@ def get_and_update_route(
             edges_distance = sum(float(edge["length_m"]) for edge in edges)
             edges_eta = sum(float(edge["weight"]) for edge in edges)
             edge_ids = [int(edge["segment_id"]) for edge in edges]
+            utilization = [
+                max(float(edge.get("active", 0)), 0) / max(float(edge.get("capacity", 1)), 1)
+                for edge in edges
+            ]
             route_options.append({
                 "route_geojson": {"type": "LineString", "coordinates": coordinates},
                 "eta_seconds": edges_eta + snap_seconds,
                 "distance_m": edges_distance + snap_distance_m,
                 "segment_ids": edge_ids,
+                "average_utilization": sum(utilization) / len(utilization) if utilization else 0,
+                "max_utilization": max(utilization, default=0),
                 "is_recommended": index == 0,
             })
         route_options.sort(key=lambda option: option["eta_seconds"])
         if not route_options:
             raise HTTPException(status_code=500, detail="The road graph returned a route without drawable geometry.")
+        route1_congested = route1_is_congested(route_options)
         for index, option in enumerate(route_options):
-            option["is_recommended"] = index == 0
+            option["route_rank"] = index + 1
+            option["equity_delta"] = (
+                -2 if route1_congested else -1
+            ) if index == 0 else 1 if index == 1 else 3
 
-        primary_option = route_options[0]
-        # Persist only the recommended option; other paths are previews.
-        selected_edges = route_edges(selected_path, "weight")
-        segment_ids = primary_option["segment_ids"]
-        eta_seconds = float(primary_option["eta_seconds"])
-        distance_m = float(primary_option["distance_m"])
-
-        extra_ratio = max(0.0, eta_seconds / max(fastest_eta_seconds, 1.0) - 1.0)
-        equity_delta = round(min(5.0, extra_ratio * 10), 2)
-        traffic_mode = current_traffic_mode()
-        if traffic_mode == "tomtom":
-            traffic_source = "TomTom traffic samples and active app trips"
-        elif traffic_mode == "simulated":
-            traffic_source = "Estimated section traffic"
-        else:
-            traffic_source = "Stored road traffic"
-        if eta_seconds > fastest_eta_seconds + 0.5:
-            percent_longer = round(extra_ratio * 100)
-            reason = (
-                f"{traffic_source} and road capacities favor spreading traffic over alternate roads; "
-                f"this route is about {percent_longer}% longer than the uncongested fastest path."
-            )
-            message = "This recommendation balances travel time with the busiest road sections."
-        else:
-            reason = f"{traffic_source} and road capacities make this the lowest-cost route."
-            message = "This is the best route under the current traffic conditions."
-
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(eta_seconds, 30))
+        rolling_score = 0.0
+        recommended_index = 0
+        quote_id = None
+        active_trip_id = None
+        updated_rows: list[dict[str, Any]] = []
+        expires_at: datetime | None = None
         with db_pool.connection() as connection:
             with connection.transaction():
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (user["id"],),
+                )
+                rolling_score = rolling_equity_for_user(connection, user["id"])
+                recommended_index = recommended_route_index(
+                    rolling_score,
+                    len(route_options),
+                    route1_congested,
+                )
+                equity_delta = equity_for_route_index(recommended_index, route_options)
+                for index, option in enumerate(route_options):
+                    option["is_recommended"] = index == recommended_index
+
+                primary_option = route_options[recommended_index]
+                segment_ids = primary_option["segment_ids"]
+                eta_seconds = float(primary_option["eta_seconds"])
+                distance_m = float(primary_option["distance_m"])
+                message = route_assignment_reason(rolling_score, recommended_index, route1_congested)
+                reason = route_traffic_reason(route1_congested, recommended_index, rolling_score)
+                expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(eta_seconds, 30))
+
                 updated_rows = connection.execute(
                     """
                     UPDATE public.road_segments
@@ -888,47 +971,32 @@ def get_and_update_route(
                 if len(updated_rows) != len(set(segment_ids)):
                     raise HTTPException(status_code=409, detail="The road network changed; request a new route.")
 
-                connection.execute(
+                active_trip_id = connection.execute(
                     """
                     INSERT INTO public.active_trips (user_id, segment_ids, expires_at)
                     VALUES (%s, %s, %s)
+                    RETURNING id
                     """,
                     (user["id"], segment_ids, expires_at),
-                )
-                connection.execute(
+                ).fetchone()["id"]
+                quote_id = connection.execute(
                     """
-                    INSERT INTO public.trip_history (
-                      user_id, start_lon, start_lat, end_lon, end_lat,
-                      from_address, to_address, segment_ids, distance_m,
-                      eta_seconds, fastest_eta_seconds, equity_delta, reason, message
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO public.route_quotes (
+                      user_id, active_trip_id, start_lon, start_lat, end_lon, end_lat,
+                      from_address, to_address, route_options, recommended_index,
+                      equity_score, fastest_eta_seconds
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
                     (
-                        user["id"], request.start_lon, request.start_lat,
-                        request.end_lon, request.end_lat, request.from_address,
-                        request.to_address, segment_ids, distance_m, eta_seconds,
-                        fastest_eta_seconds, equity_delta, reason, message,
+                        user["id"], active_trip_id,
+                        request.start_lon, request.start_lat,
+                        request.end_lon, request.end_lat,
+                        request.from_address, request.to_address,
+                        Jsonb(route_options), recommended_index,
+                        rolling_score, fastest_eta_seconds,
                     ),
-                )
-                rolling_score = connection.execute(
-                    """
-                    SELECT COALESCE(SUM(equity_delta), 0) AS rolling_score
-                    FROM public.trip_history
-                    WHERE user_id = %s
-                      AND created_at >= NOW() - (%s * INTERVAL '1 day')
-                    """,
-                    (user["id"], EQUITY_WINDOW_DAYS),
-                ).fetchone()["rolling_score"]
-                connection.execute(
-                    """
-                    INSERT INTO public.user_equity (user_id, rolling_score, updated_at)
-                    VALUES (%s, %s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE
-                    SET rolling_score = EXCLUDED.rolling_score,
-                        updated_at = EXCLUDED.updated_at
-                    """,
-                    (user["id"], rolling_score),
-                )
+                ).fetchone()["id"]
 
         apply_traffic_rows(updated_rows)
 
@@ -939,6 +1007,8 @@ def get_and_update_route(
         "distance_m": round(distance_m, 1),
         "route_geojson": primary_option["route_geojson"],
         "segment_ids": segment_ids,
+        "quote_id": str(quote_id),
+        "recommended_route_index": recommended_index,
         "routes": [
             {
                 **option,
@@ -949,7 +1019,128 @@ def get_and_update_route(
         ],
         "expires_at": expires_at.isoformat(),
         "message": message,
+        "assignment_reason": message,
         "reason": reason,
+        "route1_congested": route1_congested,
         "equity_delta": equity_delta,
-        "rolling_equity": float(rolling_score),
+        "rolling_equity": rolling_score,
+    }
+
+
+@app.post("/api/navigation/end")
+def end_navigation(
+    request: EndNavigationRequest,
+    user: dict[str, Any] = Depends(require_firebase_user),
+) -> dict[str, Any]:
+    db_pool = require_pool()
+    updated_rows: list[dict[str, Any]] = []
+    with db_pool.connection() as connection:
+        with connection.transaction():
+            quote = connection.execute(
+                """
+                SELECT * FROM public.route_quotes
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (request.quote_id, user["id"]),
+            ).fetchone()
+            if quote is None:
+                raise HTTPException(status_code=404, detail="This navigation has already ended or expired.")
+
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (user["id"],),
+            )
+            route_index = int(quote["recommended_index"])
+            route_option = quote["route_options"][route_index]
+            segment_ids = [int(segment_id) for segment_id in route_option["segment_ids"]]
+            route1_congested = route1_is_congested(quote["route_options"])
+            equity_delta = equity_for_route_index(route_index, quote["route_options"])
+            eta_seconds = float(route_option["eta_seconds"])
+            distance_m = float(route_option["distance_m"])
+            rolling_score_before = float(quote["equity_score"])
+            message = route_assignment_reason(
+                rolling_score_before,
+                route_index,
+                route1_congested,
+            )
+            reason = route_traffic_reason(route1_congested, route_index, rolling_score_before)
+
+            active_trip = connection.execute(
+                """
+                SELECT id, segment_ids
+                FROM public.active_trips
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (quote["active_trip_id"], user["id"]),
+            ).fetchone() if quote["active_trip_id"] else None
+            if active_trip is not None:
+                active_segment_ids = active_trip["segment_ids"]
+                updated_rows = connection.execute(
+                    """
+                    UPDATE public.road_segments AS roads
+                    SET user_vehicles = GREATEST(roads.user_vehicles - counts.decrement_by, 0),
+                        active_vehicles = roads.tomtom_vehicles
+                          + GREATEST(roads.user_vehicles - counts.decrement_by, 0)
+                    FROM (
+                      SELECT segment_id, COUNT(*)::INTEGER AS decrement_by
+                      FROM unnest(%s::BIGINT[]) AS items(segment_id)
+                      GROUP BY segment_id
+                    ) AS counts
+                    WHERE roads.id = counts.segment_id
+                    RETURNING roads.id, roads.capacity, roads.active_vehicles,
+                              roads.tomtom_vehicles, roads.user_vehicles,
+                              roads.tomtom_congestion_ratio, roads.tomtom_current_speed,
+                              roads.tomtom_free_flow_speed, roads.tomtom_confidence,
+                              roads.last_tomtom_sync
+                    """,
+                    (active_segment_ids,),
+                ).fetchall()
+                connection.execute(
+                    "DELETE FROM public.active_trips WHERE id = %s",
+                    (active_trip["id"],),
+                )
+
+            connection.execute(
+                """
+                INSERT INTO public.trip_history (
+                  user_id, start_lon, start_lat, end_lon, end_lat,
+                  from_address, to_address, segment_ids, distance_m,
+                  eta_seconds, fastest_eta_seconds, equity_delta, route_rank,
+                  reason, message
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    user["id"], quote["start_lon"], quote["start_lat"],
+                    quote["end_lon"], quote["end_lat"], quote["from_address"],
+                    quote["to_address"], segment_ids, distance_m, eta_seconds,
+                    quote["fastest_eta_seconds"], equity_delta, route_index + 1,
+                    reason, message,
+                ),
+            )
+            rolling_score = rolling_equity_for_user(connection, user["id"])
+            connection.execute(
+                """
+                INSERT INTO public.user_equity (user_id, rolling_score, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (user_id) DO UPDATE
+                SET rolling_score = EXCLUDED.rolling_score,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (user["id"], rolling_score),
+            )
+            connection.execute(
+                "DELETE FROM public.route_quotes WHERE id = %s",
+                (request.quote_id,),
+            )
+
+    apply_traffic_rows(updated_rows)
+    return {
+        "message": message,
+        "assignment_reason": message,
+        "reason": reason,
+        "route_rank": route_index + 1,
+        "equity_delta": equity_delta,
+        "rolling_equity": rolling_score,
     }

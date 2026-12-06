@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: smart-maps-backend
+    runtime: python
+    rootDir: BACKEND
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: SIMULATE_TRAFFIC
+        value: "true"

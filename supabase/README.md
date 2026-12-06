@@ -7,6 +7,7 @@ In Supabase SQL Editor, run all migrations in filename order:
 1. `20261125120000_backend_routing_and_access.sql` creates the PostGIS road, trip, history, equity, and role tables.
 2. `20261125123000_firebase_auth.sql` configures Firebase UID storage and Firebase-aware Row Level Security policies.
 3. `20261201090000_add_tomtom_traffic.sql` adds separate TomTom and user vehicle counts plus speed and sync metadata.
+4. `20261202110000_equity_routed_navigation.sql` adds route ranks and stores assigned routes until navigation ends.
 
 The anon key cannot run schema changes. Apply these migrations from the SQL Editor or another database-owner connection.
 

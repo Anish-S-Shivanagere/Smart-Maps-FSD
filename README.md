@@ -28,3 +28,7 @@ TomTom returns current and free-flow speeds for the road fragment closest to eac
 ## Admin access
 
 Sign in through `/admin` with a Firebase account, then grant that account the admin role using its Firebase UID as described in [the Supabase setup guide](supabase/README.md). Database policies enforce access to capacity edits.
+
+## Hosting
+
+For the Render backend and Vercel frontend setup, environment variables, and Supabase road-data import steps, follow [DEPLOYMENT.md](DEPLOYMENT.md).

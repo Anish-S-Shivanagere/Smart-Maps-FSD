@@ -54,7 +54,14 @@ Configure `SUPABASE_DB_URL`, `FIREBASE_PROJECT_ID`, and `TOMTOM_API_KEY` first. 
 
 - `GET /health` reports loaded network size and traffic source.
 - `GET /api/roads?west=...&south=...&east=...&north=...` returns visible road segments and their traffic properties as GeoJSON.
-- `POST /api/route` computes BPR-weighted route options, stores the trip and rolling equity, increments user vehicle counts, and creates an expiration record.
+- `POST /api/route` computes up to three BPR-weighted route options. Users with a rolling equity score above 5 get the shortest route; users at 5 or below get the second-fastest route when average utilization on the shortest route reaches 75%. It creates an active-trip record for the assigned path and returns per-route equity deltas (`-1` or `-2`, `+1`, `+3`). History and equity are updated when navigation ends.
+- `POST /api/navigation/end` completes the authenticated user's route quote, releases its active vehicle counts, records the assigned route and its equity change, and refreshes the rolling equity total.
 - `GET /api/auth/me` verifies the signed-in Firebase user.
 
 All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker while using the in-memory NetworkX graph. The database remains the source of truth for TomTom baseline counts, user trip counts, and trip expiration.
+
+Apply `supabase/migrations/20261202110000_equity_routed_navigation.sql` before starting this version. It adds route ranks to trip history and the short-lived route-quote table used to safely complete navigation.
+
+## Hosting
+
+For Render commands, production environment variables, and the one-time Supabase road-data import, see the repository's [deployment guide](../DEPLOYMENT.md). The deployed API reads the imported road rows from Supabase Postgres; it does not need the local GeoPackage file.

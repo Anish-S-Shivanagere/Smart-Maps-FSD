@@ -45,6 +45,11 @@ a{color:var(--paint)}
 .panel h3{margin:18px 0 6px;font-size:13px;font-weight:700;color:var(--paint)}
 .panel h3:first-child{margin-top:0}
 .row{display:flex;gap:8px}.row .primary{flex:1}
+.navigation-control{margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:var(--r);background:var(--asphalt)}
+.navigation-control p{margin:0 0 8px;line-height:1.45}
+.btn.end-navigation{width:100%;background:#7f1d1d;border-color:#b44545;color:var(--chalk)}
+.btn.end-navigation:hover{border-color:#ff8585;background:#982929}
+input:disabled{opacity:.75;cursor:not-allowed}
 
 .map-wrap{position:relative;padding:14px;min-height:0}
 #map{width:100%;height:100%;border-radius:14px;border:1px solid var(--line)}
@@ -67,6 +72,7 @@ a{color:var(--paint)}
 .split ul{padding:0;margin:0}
 .history li{padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);margin-bottom:6px;cursor:pointer;font-size:12px;background:var(--asphalt)}
 .history li:hover{border-color:var(--paint)}
+.history li[aria-disabled=true]{cursor:not-allowed;opacity:.7}
 .score{font-size:44px;font-weight:800;margin:0;color:var(--go)}
 .route-message{margin:10px 0;padding:12px;border:1px solid var(--line);border-left:4px solid var(--paint);border-radius:var(--r);background:var(--asphalt);line-height:1.5}
 .route-message p{margin:6px 0;color:var(--mute)}

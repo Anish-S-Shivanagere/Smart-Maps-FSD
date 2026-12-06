@@ -9,6 +9,7 @@ import {
 } from "./auth.js";
 import {
   fetchRoutes,
+  finishNavigation,
   geocode,
   getEquity,
   getTrips,
@@ -101,6 +102,9 @@ export default function App() {
   const [routeNotice, setRouteNotice] = useState(null);
   const [routeError, setRouteError] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [recommendedIndex, setRecommendedIndex] = useState(0);
+  const [activeQuoteId, setActiveQuoteId] = useState(null);
+  const [navigationEnding, setNavigationEnding] = useState(false);
   const [history, setHistory] = useState([]);
   const [equity, setEquityValue] = useState(0);
   const [toast, setToast] = useState("");
@@ -114,6 +118,8 @@ export default function App() {
   const fitRoutesRef = useRef(false);
   const routeLoadingRef = useRef(false);
   const toastTimerRef = useRef(null);
+  const activeQuoteRef = useRef(null);
+  activeQuoteRef.current = activeQuoteId;
 
   const showToast = useCallback(message => {
     setToast(message);
@@ -148,10 +154,18 @@ export default function App() {
 
   useEffect(() => {
     if (user?.id) {
+      setRoutes([]);
+      setRouteNotice(null);
+      setActiveQuoteId(null);
+      setActiveIndex(0);
+      setRecommendedIndex(0);
       void refreshSide(user.id);
     } else {
       setHistory([]);
       setEquityValue(0);
+      setRoutes([]);
+      setRouteNotice(null);
+      setActiveQuoteId(null);
     }
   }, [user?.id, refreshSide]);
 
@@ -257,6 +271,7 @@ export default function App() {
     });
 
     const onMapClick = async event => {
+      if (activeQuoteRef.current) return;
       if (map.getLayer("routes-line") && map.queryRenderedFeatures(event.point, { layers: ["routes-line"] }).length) return;
       const key = clickStepRef.current % 2 === 0 ? "from" : "to";
       clickStepRef.current += 1;
@@ -343,16 +358,19 @@ export default function App() {
   const requestRoutes = useCallback(async (from, to, fromAddress = "", toAddress = "") => {
     const result = await fetchRoutes(from, to, { from: fromAddress, to: toAddress });
     fitRoutesRef.current = true;
-    setActiveIndex(0);
-    setRoutes(result.routes?.length ? result.routes : [result.route]);
+    const nextRoutes = result.routes?.length ? result.routes : [result.route];
+    const nextRecommendedIndex = Math.min(result.recommended_route_index || 0, nextRoutes.length - 1);
+    setActiveIndex(nextRecommendedIndex);
+    setRecommendedIndex(nextRecommendedIndex);
+    setActiveQuoteId(result.quote_id);
+    setRoutes(nextRoutes);
     setRouteNotice(result);
     setRouteError("");
     setEquityValue(result.rolling_equity);
-    if (user?.id) await refreshSide(user.id);
-  }, [refreshSide, user?.id]);
+  }, []);
 
   async function handleGetDirections() {
-    if (routeLoadingRef.current) return;
+    if (routeLoadingRef.current || activeQuoteId) return;
     routeLoadingRef.current = true;
     setRouteLoading(true);
     setRouteError("");
@@ -394,6 +412,7 @@ export default function App() {
   }
 
   function handleSwap() {
+    if (activeQuoteId) return;
     if (!coordinates.from || !coordinates.to) return;
     const oldFrom = { coordinate: coordinates.from, label: addresses.from };
     const oldTo = { coordinate: coordinates.to, label: addresses.to };
@@ -401,7 +420,34 @@ export default function App() {
     setMapPoint("to", oldFrom.coordinate, oldFrom.label);
   }
 
+  async function handleEndNavigation() {
+    if (!activeQuoteId || navigationEnding) return;
+    setNavigationEnding(true);
+    try {
+      const result = await finishNavigation(activeQuoteId);
+      setActiveQuoteId(null);
+      setAddresses({ from: "", to: "" });
+      setCoordinates({ from: null, to: null });
+      Object.values(markerRefs.current).forEach(marker => marker?.remove());
+      markerRefs.current = { from: null, to: null };
+      clickStepRef.current = 0;
+      setRoutes([]);
+      setRouteNotice(null);
+      setRouteError("");
+      setActiveIndex(0);
+      setRecommendedIndex(0);
+      setEquityValue(result.rolling_equity);
+      if (user?.id) await refreshSide(user.id);
+      showToast("Navigation ended. Your trip was added to history.");
+    } catch (error) {
+      showToast(error.message || "Could not end this navigation.");
+    } finally {
+      setNavigationEnding(false);
+    }
+  }
+
   async function handleHistorySelect(trip) {
+    if (activeQuoteId) return;
     if (!trip.fromLL || !trip.toLL) return;
     setMapPoint("from", trip.fromLL, trip.from || "Start");
     setMapPoint("to", trip.toLL, trip.to || "Destination");
@@ -484,12 +530,18 @@ export default function App() {
 
         <aside className="panel left">
           <h3>Directions</h3>
-          <label>From<input value={addresses.from} placeholder="Search or click the map" onChange={event => handleAddressChange("from", event.target.value)} /></label>
-          <label>To<input value={addresses.to} placeholder="Search or click the map" onChange={event => handleAddressChange("to", event.target.value)} /></label>
+          <label>From<input value={addresses.from} placeholder="Search or click the map" disabled={!!activeQuoteId} onChange={event => handleAddressChange("from", event.target.value)} /></label>
+          <label>To<input value={addresses.to} placeholder="Search or click the map" disabled={!!activeQuoteId} onChange={event => handleAddressChange("to", event.target.value)} /></label>
           <div className="row">
-            <button className="btn primary" onClick={handleGetDirections} disabled={routeLoading}>{routeLoading ? "Finding route…" : "Get directions"}</button>
-            <button className="btn" onClick={handleSwap} title="Swap" aria-label="Swap start and destination">⇄</button>
+            <button className="btn primary" onClick={handleGetDirections} disabled={routeLoading || !!activeQuoteId}>{routeLoading ? "Finding route…" : activeQuoteId ? "Navigation active" : "Get directions"}</button>
+            <button className="btn" onClick={handleSwap} disabled={!!activeQuoteId} title="Swap" aria-label="Swap start and destination">⇄</button>
           </div>
+          {activeQuoteId && <div className="navigation-control">
+            <p className="muted small-t">Assigned route active. Alternative cards preview other paths; your assigned route remains in use.</p>
+            <button className="btn end-navigation" onClick={handleEndNavigation} disabled={navigationEnding}>
+              {navigationEnding ? "Saving trip…" : "End navigation"}
+            </button>
+          </div>}
 
           <h3>Live road traffic</h3>
           <label className="check"><input type="checkbox" checked={showLiveRoads} onChange={event => setShowLiveRoads(event.target.checked)} />Show congestion colors</label>
@@ -508,8 +560,8 @@ export default function App() {
             {history.length === 0
               ? <li className="muted">No routes yet. Your assigned routes appear here.</li>
               : history.map((trip, index) => (
-                <li key={`${trip.createdAt || "trip"}-${index}`} onClick={() => handleHistorySelect(trip)}>
-                  {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min
+                <li key={`${trip.createdAt || "trip"}-${index}`} onClick={() => !activeQuoteId && handleHistorySelect(trip)} aria-disabled={!!activeQuoteId}>
+                  {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min · {trip.routeRank === 3 ? "3rd" : trip.routeRank === 2 ? "2nd" : "shortest"}
                 </li>
               ))}
           </ul>
@@ -537,23 +589,24 @@ export default function App() {
                     style={{ borderLeftColor: COLORS[index % COLORS.length] }}
                     onClick={() => setActiveIndex(index)}
                   >
-                    <b>{index === 0 ? "Best traffic match · " : `Alternative ${index} · `}{Math.round(info.route.duration / 60)} min · {(info.route.distance / 1000).toFixed(1)} km</b>
-                    <small>{index === 0 ? "Recommended using current traffic and capacity." : "Click to preview this alternative."}</small>
+                    <b>{index === 0 ? "Shortest route · " : `${index + 1}${index === 1 ? "nd" : "rd"}-fastest · `}{Math.round(info.route.duration / 60)} min · {(info.route.distance / 1000).toFixed(1)} km</b>
+                    <small>{index === recommendedIndex
+                      ? routeNotice?.assignment_reason || "This is the best route for you based on your equity score."
+                      : "Alternative route available if main roads fill up. Click to preview."}</small>
                   </div>
                 ))}
                 {routeNotice && <div className="route-message">
-                  <b>{routeNotice.message}</b>
+                  <b>Traffic-aware routing</b>
                   <p>{routeNotice.reason}</p>
                   {routeNotice.eta_minutes > routeNotice.fastest_eta_minutes && <small>Uncongested fastest estimate: {routeNotice.fastest_eta_minutes} min.</small>}
                 </div>}
-                <p className="muted small-t">The recommended route is recorded in trip history. Select another option to preview its path.</p>
+                <p className="muted small-t">Your assigned route and equity change are recorded when you end navigation. Alternative routes are available to preview.</p>
               </>
             }
           </div>
           <h3>Rolling equity</h3>
-          <p className="muted">Detour credits earned in the last 30 days</p>
           <p className="score">{equity}</p>
-          <p className="muted small-t">Longer system-balancing routes earn credits that remain in your rolling score for 30 days.</p>
+          <p className="muted small-t">Your 30-day equity score is {equity}. Scores above 5 get priority on the shortest routes; scores of 5 or below may be routed to the second-best path when main roads are full.</p>
         </aside>
       </div>
     </>
