@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import json
 import logging
 import math
 import os
@@ -15,7 +14,6 @@ from threading import RLock
 from typing import Any
 from uuid import UUID
 
-import networkx as nx
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import id_token
@@ -69,13 +67,9 @@ TRAFFIC_VARIATION = (0.0, 0.22, 0.38, 0.55, 0.72, 0.88, 1.0, 1.2, 1.45, 1.7)
 logger = logging.getLogger("smart_maps.api")
 bearer_auth = HTTPBearer(auto_error=False)
 pool: ConnectionPool | None = None
-graph = nx.MultiDiGraph()
-node_coords: dict[int, tuple[float, float]] = {}
-node_ids: list[int] = []
+road_adjacency: dict[int, list[RoadEdge]] = {}
+road_edges_by_id: dict[int, RoadEdge] = {}
 node_tree: KDNode | None = None
-segment_lookup: dict[int, tuple[int, int]] = {}
-segment_simulated_ratio: dict[int, float] = {}
-weak_component_by_node: dict[int, int] = {}
 graph_lock = RLock()
 last_tomtom_sync_at: datetime | None = None
 
@@ -88,6 +82,18 @@ class KDNode:
     axis: int
     left: KDNode | None = None
     right: KDNode | None = None
+
+
+@dataclass(slots=True)
+class RoadEdge:
+    segment_id: int
+    target: int
+    base_time: float
+    length_m: float
+    capacity: int
+    simulated_ratio: float
+    active: int
+    weight: float
 
 
 def build_kd_tree(points: list[tuple[int, float, float]], depth: int = 0) -> KDNode | None:
@@ -162,16 +168,11 @@ def bpr_cost(base_time: float, active: int, capacity: int) -> float:
     return base_time * (1.0 + 0.15 * ratio**4)
 
 
-def simulated_traffic_ratio(segment_id: int, geometry: dict[str, Any], highway: str) -> float:
+def simulated_traffic_ratio(segment_id: int, lon: float, lat: float, highway: str) -> float:
     """Stable section-based demo traffic for Bengaluru when live traffic is absent."""
-    coordinates = geometry.get("coordinates", [])
-    if not SIMULATE_TRAFFIC or not coordinates:
+    if not SIMULATE_TRAFFIC:
         return 0.0
 
-    if coordinates[0] and isinstance(coordinates[0][0], (list, tuple)):
-        coordinates = [point for line in coordinates for point in line]
-    middle = coordinates[len(coordinates) // 2]
-    lon, lat = float(middle[0]), float(middle[1])
     if lat >= 13.0:
         zone = "north"
     elif lat <= 12.94:
@@ -191,19 +192,6 @@ def simulated_traffic_ratio(segment_id: int, geometry: dict[str, Any], highway: 
     return round(TRAFFIC_ZONE_PRESSURE[zone] * road_class_factor * TRAFFIC_VARIATION[variation_index], 2)
 
 
-def route_weight(_u: int, _v: int, edges: dict[int, dict[str, Any]]) -> float:
-    return min(edge["weight"] for edge in edges.values())
-
-
-def base_weight(_u: int, _v: int, edges: dict[int, dict[str, Any]]) -> float:
-    return min(edge["base_time"] for edge in edges.values())
-
-
-def best_edge(u: int, v: int, attribute: str) -> dict[str, Any]:
-    candidates = graph[u][v].values()
-    return min(candidates, key=lambda edge: edge[attribute])
-
-
 def require_pool() -> ConnectionPool:
     if pool is None:
         raise HTTPException(status_code=503, detail="The routing database is not ready.")
@@ -211,104 +199,82 @@ def require_pool() -> ConnectionPool:
 
 
 def load_graph() -> None:
-    global graph, node_coords, node_ids, node_tree, segment_lookup, segment_simulated_ratio
-    global weak_component_by_node, last_tomtom_sync_at
+    global road_adjacency, road_edges_by_id, node_tree, last_tomtom_sync_at
     db_pool = require_pool()
-    next_graph = nx.MultiDiGraph()
+    next_adjacency: dict[int, list[RoadEdge]] = {}
+    next_edges_by_id: dict[int, RoadEdge] = {}
     next_node_coords: dict[int, tuple[float, float]] = {}
-    next_segment_lookup: dict[int, tuple[int, int]] = {}
-    next_simulated_ratio: dict[int, float] = {}
-    next_weak_components: dict[int, int] = {}
+    latest_sync: datetime | None = None
 
     with db_pool.connection() as connection:
-        rows = connection.execute(
-            """
-            SELECT id, u, v, base_time_sec, length_m, capacity, active_vehicles, highway,
-                   tomtom_vehicles, user_vehicles, tomtom_congestion_ratio,
-                   tomtom_current_speed,
-                   tomtom_free_flow_speed, tomtom_confidence, last_tomtom_sync,
-                   ST_AsGeoJSON(geom)::json AS geojson,
-                   ST_X(ST_StartPoint(geom)) AS u_lon,
-                   ST_Y(ST_StartPoint(geom)) AS u_lat,
-                   ST_X(ST_EndPoint(geom)) AS v_lon,
-                   ST_Y(ST_EndPoint(geom)) AS v_lat
-            FROM public.road_segments
-            WHERE geom IS NOT NULL
-            """
-        ).fetchall()
-
-    for row in rows:
-        segment_id = int(row["id"])
-        start_node = int(row["u"])
-        end_node = int(row["v"])
-        base_time = float(row["base_time_sec"])
-        capacity = max(int(row["capacity"]), 1)
-        live_active = max(int(row["active_vehicles"]), 0)
-        geometry = row["geojson"]
-        if isinstance(geometry, str):
-            geometry = json.loads(geometry)
-
-        next_node_coords[start_node] = (float(row["u_lon"]), float(row["u_lat"]))
-        next_node_coords[end_node] = (float(row["v_lon"]), float(row["v_lat"]))
-        next_segment_lookup[segment_id] = (start_node, end_node)
-        traffic_ratio = simulated_traffic_ratio(segment_id, geometry, str(row["highway"] or ""))
-        simulated_active = round(capacity * traffic_ratio)
-        active = live_active + simulated_active
-        segment_sync = row["last_tomtom_sync"]
-        next_simulated_ratio[segment_id] = traffic_ratio
-        next_graph.add_edge(
-            start_node,
-            end_node,
-            key=segment_id,
-            segment_id=segment_id,
-            base_time=base_time,
-            length_m=float(row["length_m"]),
-            capacity=capacity,
-            active=active,
-            live_active=live_active,
-            simulated_active=simulated_active,
-            simulated_ratio=traffic_ratio,
-            tomtom_vehicles=max(int(row["tomtom_vehicles"]), 0),
-            user_vehicles=max(int(row["user_vehicles"]), 0),
-            tomtom_congestion_ratio=row["tomtom_congestion_ratio"],
-            tomtom_current_speed=row["tomtom_current_speed"],
-            tomtom_free_flow_speed=row["tomtom_free_flow_speed"],
-            tomtom_confidence=row["tomtom_confidence"],
-            last_tomtom_sync=segment_sync,
-            weight=bpr_cost(base_time, active, capacity),
-            geometry=geometry,
-        )
-
-    for component_id, component_nodes in enumerate(nx.weakly_connected_components(next_graph)):
-        for node_id in component_nodes:
-            next_weak_components[node_id] = component_id
+        with connection.cursor(name="road_segments") as cursor:
+            cursor.itersize = 2000
+            cursor.execute(
+                """
+                SELECT id, u, v, base_time_sec, length_m, capacity, active_vehicles, highway,
+                       ST_X(ST_LineInterpolatePoint(geom, 0.5)) AS mid_lon,
+                       ST_Y(ST_LineInterpolatePoint(geom, 0.5)) AS mid_lat,
+                       ST_X(ST_StartPoint(geom)) AS u_lon,
+                       ST_Y(ST_StartPoint(geom)) AS u_lat,
+                       ST_X(ST_EndPoint(geom)) AS v_lon,
+                       ST_Y(ST_EndPoint(geom)) AS v_lat,
+                       last_tomtom_sync
+                FROM public.road_segments
+                WHERE geom IS NOT NULL
+                """
+            )
+            for row in cursor:
+                segment_id = int(row["id"])
+                start_node = int(row["u"])
+                end_node = int(row["v"])
+                base_time = float(row["base_time_sec"])
+                capacity = max(int(row["capacity"]), 1)
+                live_active = max(int(row["active_vehicles"]), 0)
+                traffic_ratio = simulated_traffic_ratio(
+                    segment_id,
+                    float(row["mid_lon"]),
+                    float(row["mid_lat"]),
+                    str(row["highway"] or ""),
+                )
+                simulated_active = round(capacity * traffic_ratio)
+                edge = RoadEdge(
+                    segment_id=segment_id,
+                    target=end_node,
+                    base_time=base_time,
+                    length_m=float(row["length_m"]),
+                    capacity=capacity,
+                    simulated_ratio=traffic_ratio,
+                    active=live_active + simulated_active,
+                    weight=bpr_cost(base_time, live_active + simulated_active, capacity),
+                )
+                next_adjacency.setdefault(start_node, []).append(edge)
+                next_adjacency.setdefault(end_node, [])
+                next_edges_by_id[segment_id] = edge
+                next_node_coords[start_node] = (float(row["u_lon"]), float(row["u_lat"]))
+                next_node_coords[end_node] = (float(row["v_lon"]), float(row["v_lat"]))
+                segment_sync = row["last_tomtom_sync"]
+                if segment_sync is not None and (latest_sync is None or segment_sync > latest_sync):
+                    latest_sync = segment_sync
 
     with graph_lock:
-        graph = next_graph
-        node_coords = next_node_coords
-        node_ids = sorted(next_node_coords)
+        road_adjacency = next_adjacency
+        road_edges_by_id = next_edges_by_id
         node_tree = build_kd_tree([
-            (node, next_node_coords[node][0] * LONGITUDE_SCALE, next_node_coords[node][1])
-            for node in node_ids
+            (node, coords[0] * LONGITUDE_SCALE, coords[1])
+            for node, coords in next_node_coords.items()
         ])
-        segment_lookup = next_segment_lookup
-        segment_simulated_ratio = next_simulated_ratio
-        weak_component_by_node = next_weak_components
-        last_tomtom_sync_at = max(
-            (row["last_tomtom_sync"] for row in rows if row["last_tomtom_sync"] is not None),
-            default=None,
-        )
-    logger.info("Loaded %s road segments across %s nodes", graph.number_of_edges(), graph.number_of_nodes())
+        last_tomtom_sync_at = latest_sync
+    logger.info("Loaded %s road segments across %s nodes", len(road_edges_by_id), len(road_adjacency))
 
 
 def nearest_node(lon: float, lat: float) -> int:
-    if not node_ids or node_tree is None:
+    if not road_adjacency or node_tree is None:
         raise HTTPException(status_code=503, detail="No road network is loaded.")
     return query_kd_tree(node_tree, lon * LONGITUDE_SCALE, lat)
 
 
 def nearest_node_candidates(lon: float, lat: float, limit: int = 8) -> list[tuple[int, float]]:
-    if not node_ids or node_tree is None:
+    if not road_adjacency or node_tree is None:
         raise HTTPException(status_code=503, detail="No road network is loaded.")
     candidates = query_kd_tree_nearest(node_tree, lon * LONGITUDE_SCALE, lat, limit)
     candidates = [candidate for candidate in candidates if candidate[1] <= 250]
@@ -320,30 +286,53 @@ def nearest_node_candidates(lon: float, lat: float, limit: int = 8) -> list[tupl
     return candidates
 
 
-def route_edges(
-    path: list[int],
-    attribute: str,
+def shortest_path_edges(
+    start_node: int,
+    end_node: int,
+    weight_attribute: str = "weight",
     avoided_segments: set[int] | None = None,
     penalty: float = 1.0,
-) -> list[dict[str, Any]]:
+) -> list[RoadEdge] | None:
+    if start_node not in road_adjacency or end_node not in road_adjacency:
+        return None
+    if start_node == end_node:
+        return []
+
     avoided_segments = avoided_segments or set()
-    return [
-        min(
-            graph[path[index]][path[index + 1]].values(),
-            key=lambda edge: edge[attribute] * (penalty if edge["segment_id"] in avoided_segments else 1.0),
-        )
-        for index in range(len(path) - 1)
-    ]
+    distances = {start_node: 0.0}
+    previous: dict[int, tuple[int, RoadEdge]] = {}
+    pending = [(0.0, start_node)]
 
+    while pending:
+        distance, node = heapq.heappop(pending)
+        if distance != distances.get(node):
+            continue
+        if node == end_node:
+            break
 
-def penalized_route_weight(avoided_segments: set[int], penalty: float = 8.0):
-    def weight(_u: int, _v: int, edges: dict[int, dict[str, Any]]) -> float:
-        return min(
-            edge["weight"] * (penalty if edge["segment_id"] in avoided_segments else 1.0)
-            for edge in edges.values()
-        )
+        for edge in road_adjacency.get(node, ()):
+            if weight_attribute == "base_time":
+                edge_weight = edge.base_time
+            else:
+                edge_weight = edge.weight
+                if edge.segment_id in avoided_segments:
+                    edge_weight *= penalty
+            next_distance = distance + edge_weight
+            if next_distance < distances.get(edge.target, math.inf):
+                distances[edge.target] = next_distance
+                previous[edge.target] = (node, edge)
+                heapq.heappush(pending, (next_distance, edge.target))
 
-    return weight
+    if end_node not in previous:
+        return None
+    path: list[RoadEdge] = []
+    node = end_node
+    while node != start_node:
+        previous_node, edge = previous[node]
+        path.append(edge)
+        node = previous_node
+    path.reverse()
+    return path
 
 
 def connected_route(
@@ -351,7 +340,7 @@ def connected_route(
     start_lat: float,
     end_lon: float,
     end_lat: float,
-) -> tuple[int, int, float, float, list[int]]:
+) -> tuple[int, int, float, float, list[RoadEdge]]:
     starts = nearest_node_candidates(start_lon, start_lat)
     ends = nearest_node_candidates(end_lon, end_lat)
     pairs = sorted(
@@ -364,13 +353,11 @@ def connected_route(
     for start_node, end_node, start_snap_m, end_snap_m in pairs:
         if start_node == end_node:
             continue
-        if weak_component_by_node.get(start_node) != weak_component_by_node.get(end_node):
-            continue
         attempted_pairs += 1
-        try:
-            path = nx.shortest_path(graph, start_node, end_node, weight=route_weight)
-            return start_node, end_node, start_snap_m, end_snap_m, path
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
+        path_edges = shortest_path_edges(start_node, end_node)
+        if path_edges is not None:
+            return start_node, end_node, start_snap_m, end_snap_m, path_edges
+        else:
             if attempted_pairs >= 16:
                 break
     raise HTTPException(
@@ -379,10 +366,30 @@ def connected_route(
     )
 
 
-def route_coordinates(edges: list[dict[str, Any]]) -> list[list[float]]:
+def load_route_geometries(segment_ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not segment_ids:
+        return {}
+    with require_pool().connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, ST_AsGeoJSON(geom)::json AS geometry
+            FROM public.road_segments
+            WHERE id = ANY(%s::BIGINT[]) AND geom IS NOT NULL
+            """,
+            (segment_ids,),
+        ).fetchall()
+    return {int(row["id"]): row["geometry"] for row in rows}
+
+
+def route_coordinates(
+    edges: list[RoadEdge],
+    geometries: dict[int, dict[str, Any]],
+) -> list[list[float]]:
     coordinates: list[list[float]] = []
     for edge in edges:
-        segment_geometry = edge["geometry"]
+        segment_geometry = geometries.get(edge.segment_id)
+        if segment_geometry is None:
+            continue
         segment_coords = [list(point[:2]) for point in segment_geometry.get("coordinates", [])]
         if len(segment_coords) < 2:
             continue
@@ -403,29 +410,13 @@ def apply_traffic_rows(rows: list[dict[str, Any]]) -> None:
     with graph_lock:
         for row in rows:
             segment_id = int(row["id"])
-            endpoints = segment_lookup.get(segment_id)
-            if endpoints is None or not graph.has_edge(*endpoints, key=segment_id):
+            edge = road_edges_by_id.get(segment_id)
+            if edge is None:
                 continue
-            edge = graph[endpoints[0]][endpoints[1]][segment_id]
-            edge["live_active"] = max(int(row["active_vehicles"]), 0)
-            edge["capacity"] = max(int(row["capacity"]), 1)
-            if "tomtom_vehicles" in row:
-                edge["tomtom_vehicles"] = max(int(row["tomtom_vehicles"]), 0)
-            if "user_vehicles" in row:
-                edge["user_vehicles"] = max(int(row["user_vehicles"]), 0)
-            if "tomtom_congestion_ratio" in row:
-                edge["tomtom_congestion_ratio"] = row["tomtom_congestion_ratio"]
-            if "tomtom_current_speed" in row:
-                edge["tomtom_current_speed"] = row["tomtom_current_speed"]
-            if "tomtom_free_flow_speed" in row:
-                edge["tomtom_free_flow_speed"] = row["tomtom_free_flow_speed"]
-            if "tomtom_confidence" in row:
-                edge["tomtom_confidence"] = row["tomtom_confidence"]
-            if "last_tomtom_sync" in row:
-                edge["last_tomtom_sync"] = row["last_tomtom_sync"]
-            edge["simulated_active"] = round(edge["capacity"] * edge["simulated_ratio"])
-            edge["active"] = edge["live_active"] + edge["simulated_active"]
-            edge["weight"] = bpr_cost(edge["base_time"], edge["active"], edge["capacity"])
+            live_active = max(int(row["active_vehicles"]), 0)
+            edge.capacity = max(int(row["capacity"]), 1)
+            edge.active = live_active + round(edge.capacity * edge.simulated_ratio)
+            edge.weight = bpr_cost(edge.base_time, edge.active, edge.capacity)
 
 
 def expire_due_trips() -> None:
@@ -660,8 +651,8 @@ class RoadCapacityUpdate(BaseModel):
 async def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "road_segments": graph.number_of_edges(),
-        "nodes": graph.number_of_nodes(),
+        "road_segments": len(road_edges_by_id),
+        "nodes": len(road_adjacency),
         "traffic_mode": current_traffic_mode(),
         "tomtom_last_sync": last_tomtom_sync_at.isoformat() if last_tomtom_sync_at else None,
     }
@@ -776,7 +767,11 @@ def get_roads(
                     "highway": row["highway"],
                     "capacity": row["capacity"],
                     "active_vehicles": int(row["active_vehicles"]) + round(
-                        max(int(row["capacity"]), 1) * segment_simulated_ratio.get(int(row["id"]), 0.0)
+                        max(int(row["capacity"]), 1)
+                        * (
+                            road_edges_by_id[int(row["id"])].simulated_ratio
+                            if int(row["id"]) in road_edges_by_id else 0.0
+                        )
                     ),
                     "tomtom_vehicles": int(row["tomtom_vehicles"]),
                     "user_vehicles": int(row["user_vehicles"]),
@@ -833,7 +828,7 @@ def get_and_update_route(
     request: RouteRequest,
     user: dict[str, Any] = Depends(require_firebase_user),
 ) -> dict[str, Any]:
-    if not graph.number_of_nodes():
+    if not road_adjacency:
         raise HTTPException(status_code=503, detail="No road network is loaded.")
 
     db_pool = require_pool()
@@ -843,67 +838,65 @@ def get_and_update_route(
             (request.start_lat - request.end_lat) * 111_320,
         ) < 30:
             raise HTTPException(status_code=422, detail="Choose different start and destination points.")
-        start_node, end_node, start_snap_m, end_snap_m, selected_path = connected_route(
+        start_node, end_node, start_snap_m, end_snap_m, selected_edges = connected_route(
             request.start_lon,
             request.start_lat,
             request.end_lon,
             request.end_lat,
         )
-        try:
-            fastest_path = nx.shortest_path(graph, start_node, end_node, weight=base_weight)
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            fastest_path = selected_path
+        fastest_edges = shortest_path_edges(start_node, end_node, weight_attribute="base_time")
+        if fastest_edges is None:
+            fastest_edges = selected_edges
 
-        selected_edges = route_edges(selected_path, "weight")
-        fastest_edges = route_edges(fastest_path, "base_time")
-        segment_ids = [int(edge["segment_id"]) for edge in selected_edges]
+        segment_ids = [edge.segment_id for edge in selected_edges]
         snap_distance_m = start_snap_m + end_snap_m
         snap_seconds = snap_distance_m / 1.4
-        fastest_eta_seconds = sum(float(edge["base_time"]) for edge in fastest_edges) + snap_seconds
+        fastest_eta_seconds = sum(edge.base_time for edge in fastest_edges) + snap_seconds
 
-        route_paths = [selected_path]
         route_path_edges = [selected_edges]
         seen_routes = {tuple(segment_ids)}
         avoided_segments: set[int] = set()
-        while len(route_paths) < 3:
+        while len(route_path_edges) < 3:
             previous_edges = route_path_edges[-1]
-            previous_ids = [int(edge["segment_id"]) for edge in previous_edges]
+            previous_ids = [edge.segment_id for edge in previous_edges]
             middle_ids = previous_ids[1:-1] if len(previous_ids) > 2 else previous_ids
             if not middle_ids:
                 break
             avoided_segments.update(middle_ids)
-            try:
-                alternative_path = nx.shortest_path(
-                    graph,
-                    start_node,
-                    end_node,
-                    weight=penalized_route_weight(avoided_segments),
-                )
-            except (nx.NetworkXNoPath, nx.NodeNotFound):
+            alternative_edges = shortest_path_edges(
+                start_node,
+                end_node,
+                avoided_segments=avoided_segments,
+                penalty=8.0,
+            )
+            if alternative_edges is None:
                 break
-            alternative_edges = route_edges(alternative_path, "weight", avoided_segments, penalty=8.0)
-            signature = tuple(int(edge["segment_id"]) for edge in alternative_edges)
+            signature = tuple(edge.segment_id for edge in alternative_edges)
             if signature in seen_routes:
                 break
             seen_routes.add(signature)
-            route_paths.append(alternative_path)
             route_path_edges.append(alternative_edges)
 
+        route_segment_ids = list(dict.fromkeys(
+            edge.segment_id
+            for edges in route_path_edges
+            for edge in edges
+        ))
+        route_geometries = load_route_geometries(route_segment_ids)
         route_options = []
-        for index, path in enumerate(route_paths):
-            edges = route_path_edges[index]
-            coordinates = route_coordinates(edges)
+        for index, edges in enumerate(route_path_edges):
+            coordinates = route_coordinates(edges, route_geometries)
             if len(coordinates) < 2:
                 continue
             if math.hypot(coordinates[0][0] - request.start_lon, coordinates[0][1] - request.start_lat) > 1e-7:
                 coordinates.insert(0, [request.start_lon, request.start_lat])
             if math.hypot(coordinates[-1][0] - request.end_lon, coordinates[-1][1] - request.end_lat) > 1e-7:
                 coordinates.append([request.end_lon, request.end_lat])
-            edges_distance = sum(float(edge["length_m"]) for edge in edges)
-            edges_eta = sum(float(edge["weight"]) for edge in edges)
-            edge_ids = [int(edge["segment_id"]) for edge in edges]
+            edges_distance = sum(edge.length_m for edge in edges)
+            edges_eta = sum(edge.weight for edge in edges)
+            edge_ids = [edge.segment_id for edge in edges]
             utilization = [
-                max(float(edge.get("active", 0)), 0) / max(float(edge.get("capacity", 1)), 1)
+                max(edge.active, 0) / max(edge.capacity, 1)
                 for edge in edges
             ]
             route_options.append({

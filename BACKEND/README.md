@@ -58,7 +58,7 @@ Configure `SUPABASE_DB_URL`, `FIREBASE_PROJECT_ID`, and `TOMTOM_API_KEY` first. 
 - `POST /api/navigation/end` completes the authenticated user's route quote, releases its active vehicle counts, records the assigned route and its equity change, and refreshes the rolling equity total.
 - `GET /api/auth/me` verifies the signed-in Firebase user.
 
-All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker while using the in-memory NetworkX graph. The database remains the source of truth for TomTom baseline counts, user trip counts, and trip expiration.
+All `/api/*` routes require `Authorization: Bearer <Firebase ID token>`. Run one Uvicorn worker with the in-memory compact road adjacency graph. Startup streams lightweight road fields from Postgres; route geometry is fetched only for the candidate routes. The database remains the source of truth for TomTom baseline counts, user trip counts, and trip expiration.
 
 Apply `supabase/migrations/20261202110000_equity_routed_navigation.sql` before starting this version. It adds route ranks to trip history and the short-lived route-quote table used to safely complete navigation.
 

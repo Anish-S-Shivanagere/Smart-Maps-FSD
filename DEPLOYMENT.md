@@ -52,6 +52,6 @@ The included `FRONTEND/vercel.json` sends application paths such as `/admin` bac
 
 ## Notes
 
-- Keep one Uvicorn worker. The backend builds a NetworkX road graph in memory at startup.
+- Keep one Uvicorn worker. The backend builds a compact, slotted road adjacency graph in memory at startup and loads route geometry on demand.
 - The initial Render startup loads every imported road row. Select an instance with enough memory for the graph. Render's free web services sleep after 15 minutes without inbound traffic and can take about a minute to start again, so use a paid instance if you need consistently warm production responses.
 - Keep `SUPABASE_DB_URL` and `TOMTOM_API_KEY` only in Render's environment (and the ignored local `BACKEND/.env` for development). Never put either in a `VITE_*` variable.
