@@ -35,7 +35,7 @@ When prompted, set:
 - `SUPABASE_DB_URL`: the Supabase Postgres Session pooler URL.
 - `FRONTEND_ORIGIN`: the exact production origin from Vercel, such as `https://your-project.vercel.app` (no path or trailing slash).
 
-`SIMULATE_TRAFFIC=true` is set by the Blueprint as a fallback. To enable live TomTom traffic, add `TOMTOM_API_KEY` to the Render service's environment after creation. Do not add this key to Vercel.
+`SIMULATE_TRAFFIC=true` assigns startup-random estimated loads from 25% to 70% to road segments without fresh TomTom data; fresh TomTom samples take precedence on matched segments. To enable live TomTom traffic, add `TOMTOM_API_KEY` to the Render service's environment after creation. Do not add this key to Vercel.
 
 After deploy, open `https://<your-render-service>.onrender.com/health`. Confirm it returns `"status":"ok"` and a nonzero `road_segments` count.
 

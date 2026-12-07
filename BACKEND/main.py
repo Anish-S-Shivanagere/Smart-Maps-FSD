@@ -5,6 +5,7 @@ import heapq
 import logging
 import math
 import os
+import random
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -45,23 +46,13 @@ FRONTEND_ORIGINS = [
     if origin.strip()
 ]
 ROUTE1_CONGESTION_THRESHOLD = 0.50
+EQUITY_PRIORITY_SCORE_THRESHOLD = 5.0
+EQUITY_FASTEST_ROUTE_CHANCE = 0.20
 LONGITUDE_SCALE = math.cos(math.radians(13.0))
-SIMULATE_TRAFFIC = (
-    not TOMTOM_API_KEY
-    and os.getenv("SIMULATE_TRAFFIC", "true").strip().lower() in {"1", "true", "yes", "on"}
-)
+SIMULATE_TRAFFIC = os.getenv("SIMULATE_TRAFFIC", "true").strip().lower() in {"1", "true", "yes", "on"}
 TOMTOM_SYNC_INTERVAL_SECONDS = max(60, int(os.getenv("TOMTOM_SYNC_INTERVAL_SECONDS", "900")))
 TOMTOM_BATCH_SIZE = max(1, min(15, int(os.getenv("TOMTOM_BATCH_SIZE", "5"))))
 TOMTOM_STALE_AFTER_MINUTES = max(30, int(os.getenv("TOMTOM_STALE_AFTER_MINUTES", "120")))
-TRAFFIC_ZONE_PRESSURE = {
-    "central": 1.0,
-    "east": 0.82,
-    "south": 0.72,
-    "north": 0.68,
-    "west": 0.58,
-    "outer": 0.38,
-}
-TRAFFIC_VARIATION = (0.0, 0.22, 0.38, 0.55, 0.72, 0.88, 1.0, 1.2, 1.45, 1.7)
 
 logger = logging.getLogger("smart_maps.api")
 bearer_auth = HTTPBearer(auto_error=False)
@@ -91,6 +82,7 @@ class RoadEdge:
     length_m: float
     capacity: int
     simulated_ratio: float
+    has_live_traffic: bool
     active: int
     weight: float
 
@@ -167,28 +159,20 @@ def bpr_cost(base_time: float, active: int, capacity: int) -> float:
     return base_time * (1.0 + 0.15 * ratio**4)
 
 
-def simulated_traffic_ratio(segment_id: int, lon: float, lat: float, highway: str) -> float:
-    """Stable section-based demo traffic for Bengaluru when live traffic is absent."""
+def simulated_traffic_ratio() -> float:
+    """Return a startup-stable estimated load for a road without fresh live data."""
     if not SIMULATE_TRAFFIC:
         return 0.0
+    return random.uniform(0.25, 0.70)
 
-    if lat >= 13.0:
-        zone = "north"
-    elif lat <= 12.94:
-        zone = "south"
-    elif lon < 77.56:
-        zone = "west"
-    elif lon > 77.63:
-        zone = "east"
-    elif 77.56 <= lon <= 77.63:
-        zone = "central"
-    else:
-        zone = "outer"
 
-    zone_index = tuple(TRAFFIC_ZONE_PRESSURE).index(zone)
-    variation_index = (segment_id * 37 + zone_index * 17) % len(TRAFFIC_VARIATION)
-    road_class_factor = 1.18 if highway in {"motorway", "trunk", "primary", "secondary"} else 0.82
-    return round(TRAFFIC_ZONE_PRESSURE[zone] * road_class_factor * TRAFFIC_VARIATION[variation_index], 2)
+def has_fresh_tomtom_traffic(row: dict[str, Any]) -> bool:
+    last_sync = row.get("last_tomtom_sync")
+    if last_sync is None or row.get("tomtom_current_speed") is None:
+        return False
+    if last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last_sync <= timedelta(minutes=TOMTOM_STALE_AFTER_MINUTES)
 
 
 def require_pool() -> ConnectionPool:
@@ -210,9 +194,8 @@ def load_graph() -> None:
             cursor.itersize = 2000
             cursor.execute(
                 """
-                SELECT id, u, v, base_time_sec, length_m, capacity, active_vehicles, highway,
-                       ST_X(ST_LineInterpolatePoint(geom, 0.5)) AS mid_lon,
-                       ST_Y(ST_LineInterpolatePoint(geom, 0.5)) AS mid_lat,
+                SELECT id, u, v, base_time_sec, length_m, capacity,
+                       user_vehicles, tomtom_vehicles, tomtom_current_speed,
                        ST_X(ST_StartPoint(geom)) AS u_lon,
                        ST_Y(ST_StartPoint(geom)) AS u_lat,
                        ST_X(ST_EndPoint(geom)) AS v_lon,
@@ -228,14 +211,12 @@ def load_graph() -> None:
                 end_node = int(row["v"])
                 base_time = float(row["base_time_sec"])
                 capacity = max(int(row["capacity"]), 1)
-                live_active = max(int(row["active_vehicles"]), 0)
-                traffic_ratio = simulated_traffic_ratio(
-                    segment_id,
-                    float(row["mid_lon"]),
-                    float(row["mid_lat"]),
-                    str(row["highway"] or ""),
-                )
-                simulated_active = round(capacity * traffic_ratio)
+                has_live_traffic = has_fresh_tomtom_traffic(row)
+                traffic_ratio = simulated_traffic_ratio()
+                user_active = max(int(row["user_vehicles"]), 0)
+                tomtom_active = max(int(row["tomtom_vehicles"]), 0) if has_live_traffic else 0
+                estimated_active = round(capacity * traffic_ratio) if not has_live_traffic else 0
+                active = user_active + tomtom_active + estimated_active
                 edge = RoadEdge(
                     segment_id=segment_id,
                     target=end_node,
@@ -243,8 +224,9 @@ def load_graph() -> None:
                     length_m=float(row["length_m"]),
                     capacity=capacity,
                     simulated_ratio=traffic_ratio,
-                    active=live_active + simulated_active,
-                    weight=bpr_cost(base_time, live_active + simulated_active, capacity),
+                    has_live_traffic=has_live_traffic,
+                    active=active,
+                    weight=bpr_cost(base_time, active, capacity),
                 )
                 next_adjacency.setdefault(start_node, []).append(edge)
                 next_adjacency.setdefault(end_node, [])
@@ -412,9 +394,12 @@ def apply_traffic_rows(rows: list[dict[str, Any]]) -> None:
             edge = road_edges_by_id.get(segment_id)
             if edge is None:
                 continue
-            live_active = max(int(row["active_vehicles"]), 0)
             edge.capacity = max(int(row["capacity"]), 1)
-            edge.active = live_active + round(edge.capacity * edge.simulated_ratio)
+            edge.has_live_traffic = has_fresh_tomtom_traffic(row)
+            user_active = max(int(row.get("user_vehicles", 0)), 0)
+            tomtom_active = max(int(row.get("tomtom_vehicles", 0)), 0) if edge.has_live_traffic else 0
+            estimated_active = round(edge.capacity * edge.simulated_ratio) if not edge.has_live_traffic else 0
+            edge.active = user_active + tomtom_active + estimated_active
             edge.weight = bpr_cost(edge.base_time, edge.active, edge.capacity)
 
 
@@ -474,15 +459,15 @@ async def expiration_worker() -> None:
 
 
 def current_traffic_mode() -> str:
-    if SIMULATE_TRAFFIC:
-        return "simulated"
-    if not TOMTOM_API_KEY:
-        return "unavailable"
-    if last_tomtom_sync_at is not None:
+    if TOMTOM_API_KEY and last_tomtom_sync_at is not None:
         age = datetime.now(timezone.utc) - last_tomtom_sync_at
         if age <= timedelta(minutes=TOMTOM_STALE_AFTER_MINUTES):
             return "tomtom"
-    return "tomtom_pending"
+    if TOMTOM_API_KEY:
+        return "tomtom_pending"
+    if SIMULATE_TRAFFIC:
+        return "simulated"
+    return "unavailable"
 
 
 async def tomtom_traffic_worker() -> None:
@@ -540,6 +525,8 @@ async def lifespan(_app: FastAPI):
     await asyncio.to_thread(load_graph)
     workers = [asyncio.create_task(expiration_worker())]
     if TOMTOM_API_KEY:
+        if SIMULATE_TRAFFIC:
+            logger.info("Using fresh TomTom samples where matched and estimated loads on other roads")
         workers.append(asyncio.create_task(tomtom_traffic_worker()))
     elif SIMULATE_TRAFFIC:
         logger.info("TOMTOM_API_KEY is not configured; using demo traffic estimates")
@@ -682,8 +669,13 @@ def route_is_congested(route_option: dict[str, Any]) -> bool:
 def recommended_route_index(
     route_count: int,
     route1_congested: bool,
+    rolling_score: float,
 ) -> int:
-    return 1 if route_count > 1 and route1_congested else 0
+    if route_count <= 1 or not route1_congested:
+        return 0
+    if rolling_score > EQUITY_PRIORITY_SCORE_THRESHOLD and random.random() < EQUITY_FASTEST_ROUTE_CHANCE:
+        return 0
+    return 1
 
 
 def equity_for_route_index(index: int, route_options: list[dict[str, Any]]) -> int:
@@ -695,11 +687,21 @@ def route_assignment_reason(
     route_count: int,
     route1_congested: bool,
     route1_utilization: float,
+    rolling_score: float,
 ) -> str:
+    if route_index == 0 and route1_congested and route_count > 1:
+        return (
+            f"The quickest route averages {route1_utilization:.0%} capacity use, above 50%. "
+            "Your equity score qualified for a 20% priority chance, and the quickest route was selected."
+        )
     if route_index == 1 and route1_congested:
+        priority_text = (
+            " Your score above 5 gives a 20% chance to keep the quickest route on future requests."
+            if rolling_score > EQUITY_PRIORITY_SCORE_THRESHOLD else ""
+        )
         return (
             f"The quickest route averages {route1_utilization:.0%} capacity use, "
-            "so this second-fastest route is assigned to spread traffic."
+            "so this second-fastest route is assigned to spread traffic." + priority_text
         )
     if route1_congested and route_count == 1:
         return (
@@ -717,11 +719,22 @@ def route_traffic_reason(
     route_index: int,
     route1_utilization: float,
     assigned_utilization: float,
+    route_count: int,
+    rolling_score: float,
 ) -> str:
+    if route1_congested and route_index == 0 and route_count > 1:
+        return (
+            f"The quickest route averages {route1_utilization:.0%} capacity use. "
+            "Your equity score qualified for the 20% priority draw, which kept you on it."
+        )
     if route1_congested and route_index == 1:
+        priority_text = (
+            " Your score above 5 gives you a 20% chance of keeping the quickest route."
+            if rolling_score > EQUITY_PRIORITY_SCORE_THRESHOLD else ""
+        )
         return (
             f"The quickest route averages {route1_utilization:.0%} capacity use, above the 50% threshold. "
-            f"The assigned second-fastest route averages {assigned_utilization:.0%}."
+            f"The assigned second-fastest route averages {assigned_utilization:.0%}." + priority_text
         )
     if route1_congested:
         return (
@@ -762,38 +775,41 @@ def get_roads(
             (west, south, east, north, limit),
         ).fetchall()
 
+    features = []
+    for row in rows:
+        edge = road_edges_by_id.get(int(row["id"]))
+        has_live_traffic = edge.has_live_traffic if edge else has_fresh_tomtom_traffic(row)
+        capacity = max(int(row["capacity"]), 1)
+        user_vehicles = max(int(row["user_vehicles"]), 0)
+        tomtom_vehicles = max(int(row["tomtom_vehicles"]), 0) if has_live_traffic else 0
+        estimated_vehicles = round(capacity * edge.simulated_ratio) if edge and not has_live_traffic else 0
+        features.append({
+            "type": "Feature",
+            "id": row["id"],
+            "properties": {
+                "id": row["id"],
+                "osm_id": row["osm_id"],
+                "name": row["name"],
+                "highway": row["highway"],
+                "capacity": row["capacity"],
+                "active_vehicles": user_vehicles + tomtom_vehicles + estimated_vehicles,
+                "traffic_source": "tomtom" if has_live_traffic else "estimated",
+                "estimated_load_ratio": edge.simulated_ratio if edge and not has_live_traffic else None,
+                "tomtom_vehicles": tomtom_vehicles,
+                "user_vehicles": int(row["user_vehicles"]),
+                "tomtom_congestion_ratio": row["tomtom_congestion_ratio"] if has_live_traffic else None,
+                "tomtom_current_speed": row["tomtom_current_speed"] if has_live_traffic else None,
+                "tomtom_free_flow_speed": row["tomtom_free_flow_speed"] if has_live_traffic else None,
+                "tomtom_confidence": row["tomtom_confidence"] if has_live_traffic else None,
+                "last_tomtom_sync": row["last_tomtom_sync"].isoformat()
+                if has_live_traffic and row["last_tomtom_sync"] else None,
+            },
+            "geometry": row["geometry"],
+        })
+
     return {
         "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "id": row["id"],
-                "properties": {
-                    "id": row["id"],
-                    "osm_id": row["osm_id"],
-                    "name": row["name"],
-                    "highway": row["highway"],
-                    "capacity": row["capacity"],
-                    "active_vehicles": int(row["active_vehicles"]) + round(
-                        max(int(row["capacity"]), 1)
-                        * (
-                            road_edges_by_id[int(row["id"])].simulated_ratio
-                            if int(row["id"]) in road_edges_by_id else 0.0
-                        )
-                    ),
-                    "tomtom_vehicles": int(row["tomtom_vehicles"]),
-                    "user_vehicles": int(row["user_vehicles"]),
-                    "tomtom_congestion_ratio": row["tomtom_congestion_ratio"],
-                    "tomtom_current_speed": row["tomtom_current_speed"],
-                    "tomtom_free_flow_speed": row["tomtom_free_flow_speed"],
-                    "tomtom_confidence": row["tomtom_confidence"],
-                    "last_tomtom_sync": row["last_tomtom_sync"].isoformat()
-                    if row["last_tomtom_sync"] else None,
-                },
-                "geometry": row["geometry"],
-            }
-            for row in rows
-        ],
+        "features": features,
         "traffic_mode": current_traffic_mode(),
         "traffic_updated_at": last_tomtom_sync_at.isoformat() if last_tomtom_sync_at else None,
     }
@@ -816,7 +832,8 @@ def update_road_capacity(
                       + user_vehicles
                 WHERE id = %s
                 RETURNING id, capacity, active_vehicles, tomtom_vehicles, user_vehicles,
-                          tomtom_congestion_ratio
+                          tomtom_congestion_ratio, tomtom_current_speed,
+                          tomtom_free_flow_speed, tomtom_confidence, last_tomtom_sync
                 """,
                 (request.capacity, request.capacity, request.capacity, segment_id),
             ).fetchone()
@@ -908,6 +925,7 @@ def get_and_update_route(
                 for edge in edges
             ]
             average_utilization = sum(utilization) / len(utilization) if utilization else 0
+            live_segment_count = sum(edge.has_live_traffic for edge in edges)
             route_options.append({
                 "route_geojson": {"type": "LineString", "coordinates": coordinates},
                 "eta_seconds": edges_eta + snap_seconds,
@@ -915,6 +933,8 @@ def get_and_update_route(
                 "segment_ids": edge_ids,
                 "average_utilization": average_utilization,
                 "max_utilization": max(utilization, default=0),
+                "live_segment_count": live_segment_count,
+                "estimated_segment_count": len(edges) - live_segment_count if SIMULATE_TRAFFIC else 0,
                 "is_congested": average_utilization > ROUTE1_CONGESTION_THRESHOLD,
                 "is_recommended": index == 0,
             })
@@ -945,6 +965,7 @@ def get_and_update_route(
                 recommended_index = recommended_route_index(
                     len(route_options),
                     route1_congested,
+                    rolling_score,
                 )
                 equity_delta = equity_for_route_index(recommended_index, route_options)
                 for index, option in enumerate(route_options):
@@ -960,12 +981,15 @@ def get_and_update_route(
                     len(route_options),
                     route1_congested,
                     route1_utilization,
+                    rolling_score,
                 )
                 reason = route_traffic_reason(
                     route1_congested,
                     recommended_index,
                     route1_utilization,
                     assigned_utilization,
+                    len(route_options),
+                    rolling_score,
                 )
                 expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(eta_seconds, 30))
 
@@ -1071,6 +1095,7 @@ def end_navigation(
             route1_utilization = float(quote["route_options"][0].get("average_utilization", 0))
             assigned_utilization = float(route_option.get("average_utilization", 0))
             route1_congested = route_is_congested(quote["route_options"][0])
+            rolling_score_before = float(quote["equity_score"])
             equity_delta = equity_for_route_index(route_index, quote["route_options"])
             eta_seconds = float(route_option["eta_seconds"])
             distance_m = float(route_option["distance_m"])
@@ -1079,12 +1104,15 @@ def end_navigation(
                 len(quote["route_options"]),
                 route1_congested,
                 route1_utilization,
+                rolling_score_before,
             )
             reason = route_traffic_reason(
                 route1_congested,
                 route_index,
                 route1_utilization,
                 assigned_utilization,
+                len(quote["route_options"]),
+                rolling_score_before,
             )
 
             active_trip = connection.execute(

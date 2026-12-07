@@ -76,6 +76,9 @@ input:disabled{opacity:.75;cursor:not-allowed}
 .history li:hover{border-color:var(--paint)}
 .history li[aria-disabled=true]{cursor:not-allowed;opacity:.7}
 .history-toggle{width:100%;margin:2px 0 12px}
+.preset-routes{display:grid;gap:6px;margin:6px 0 14px}
+.btn.preset-route{width:100%;padding:8px 10px;text-align:left;font-size:12px;line-height:1.35}
+.route-source{display:block;margin-top:4px;color:var(--mute);font-size:11px}
 .score{font-size:44px;font-weight:800;margin:0;color:var(--go)}
 .route-message{margin:10px 0;padding:12px;border:1px solid var(--line);border-left:4px solid var(--paint);border-radius:var(--r);background:var(--asphalt);line-height:1.5}
 .route-message p{margin:6px 0;color:var(--mute)}

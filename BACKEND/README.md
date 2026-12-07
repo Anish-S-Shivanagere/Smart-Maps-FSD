@@ -40,7 +40,7 @@ The API calls TomTom's Flow Segment Data service using the key from `BACKEND/.en
 
 The default schedule samples five checkpoints every 15 minutes and rotates through all fifteen checkpoints, refreshing each about every 45 minutes. This uses about 14,400 requests over 30 days. TomTom's [pricing page](https://docs.tomtom.com/pricing) currently lists 20,000 free monthly requests for Flow Segment Data; confirm the quota for your key before changing `TOMTOM_BATCH_SIZE` or `TOMTOM_SYNC_INTERVAL_SECONDS`. If a sample has not refreshed for two hours, its TomTom baseline is cleared while active app trips are preserved.
 
-If `TOMTOM_API_KEY` is empty, demo estimates are used only when `SIMULATE_TRAFFIC=true`. When the key is present, TomTom traffic takes priority and demo traffic is disabled.
+Fresh TomTom samples are used for roads that were matched to a checkpoint within the configured stale window. Roads without a fresh match receive a startup-random estimated load between 25% and 70% when `SIMULATE_TRAFFIC=true`, including when the TomTom key is configured. These estimates are synthetic capacity pressure, not observed vehicle counts.
 
 ## FastAPI
 
@@ -54,7 +54,7 @@ Configure `SUPABASE_DB_URL`, `FIREBASE_PROJECT_ID`, and `TOMTOM_API_KEY` first. 
 
 - `GET /health` reports loaded network size and traffic source.
 - `GET /api/roads?west=...&south=...&east=...&north=...` returns visible road segments and their traffic properties as GeoJSON.
-- `POST /api/route` computes up to three BPR-weighted route options and reports each route's average and peak capacity use separately. If the quickest route's average capacity use is above 50% and another option exists, the second-fastest route is assigned to spread traffic. It creates an active-trip record for the assigned path and returns per-route equity deltas (`-1` or `-2`, `+1`, `+3`). History and equity are updated when navigation ends.
+- `POST /api/route` computes up to three BPR-weighted route options and reports each route's average and peak capacity use separately. If the quickest route's average capacity use is above 50%, load balancing assigns the second-fastest route; users with a rolling equity score above 5 get a 20% chance to keep the quickest route. It creates an active-trip record for the assigned path and returns per-route equity deltas (`-1` or `-2`, `+1`, `+3`). History and equity are updated when navigation ends.
 - `POST /api/navigation/end` completes the authenticated user's route quote, releases its active vehicle counts, records the assigned route and its equity change, keeps a compact daily score ledger for the rolling 30-day total, and retains the ten most recent trip details per user. Rolling equity is floored at zero.
 - `GET /api/auth/me` verifies the signed-in Firebase user.
 

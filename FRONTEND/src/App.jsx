@@ -21,6 +21,40 @@ import {
 const COLORS = ["#1d4ed8", "#f59e0b", "#7c3aed", "#e11d48"];
 const EMPTY_FEATURE_COLLECTION = { type: "FeatureCollection", features: [] };
 const METERS_PER_DEGREE = 111_320;
+const CHECKPOINT_ROUTE_PRESETS = [
+  {
+    from: { name: "Banashankari Bus Stand", point: [12.9255, 77.5468] },
+    to: { name: "Silk Board Junction", point: [12.9177, 77.6238] },
+  },
+  {
+    from: { name: "Nayandahalli Junction", point: [12.9422, 77.5218] },
+    to: { name: "Marathahalli Bridge", point: [12.9592, 77.6974] },
+  },
+  {
+    from: { name: "KR Puram Hanging Bridge", point: [13.0012, 77.6780] },
+    to: { name: "Hebbal Flyover", point: [13.0358, 77.5970] },
+  },
+  {
+    from: { name: "Yeshwanthpur Circle", point: [13.0226, 77.5562] },
+    to: { name: "MG Road / Trinity", point: [12.9733, 77.6197] },
+  },
+  {
+    from: { name: "Electronic City Flyover", point: [12.8452, 77.6602] },
+    to: { name: "Koramangala Sony World", point: [12.9365, 77.6269] },
+  },
+  {
+    from: { name: "Mekhri Circle", point: [13.0127, 77.5847] },
+    to: { name: "Bellandur EcoSpace", point: [12.9260, 77.6762] },
+  },
+  {
+    from: { name: "Tin Factory", point: [12.9968, 77.6611] },
+    to: { name: "Jayadeva Flyover", point: [12.9165, 77.5996] },
+  },
+  {
+    from: { name: "MG Road / Trinity", point: [12.9733, 77.6197] },
+    to: { name: "Indiranagar 100ft Rd", point: [12.9784, 77.6408] },
+  },
+];
 
 function isRoadNearRoute(roadGeometry, routeGeometry, radiusMeters = 220) {
   const roadCoordinates = roadGeometry?.type === "MultiLineString"
@@ -408,6 +442,25 @@ export default function App() {
     }
   }
 
+  async function handleCheckpointRoute(preset) {
+    if (routeLoadingRef.current || activeQuoteId) return;
+    routeLoadingRef.current = true;
+    setRouteLoading(true);
+    setRouteError("");
+    setMapPoint("from", preset.from.point, preset.from.name);
+    setMapPoint("to", preset.to.point, preset.to.name);
+    try {
+      await requestRoutes(preset.from.point, preset.to.point, preset.from.name, preset.to.name);
+    } catch (error) {
+      const message = error.message || "Could not find a route.";
+      setRouteError(message);
+      showToast(message);
+    } finally {
+      routeLoadingRef.current = false;
+      setRouteLoading(false);
+    }
+  }
+
   function handleAddressChange(key, value) {
     setAddresses(current => ({ ...current, [key]: value }));
     setCoordinates(current => ({ ...current, [key]: null }));
@@ -549,13 +602,28 @@ export default function App() {
           <label className="check"><input type="checkbox" checked={showLiveRoads} onChange={event => setShowLiveRoads(event.target.checked)} />Show congestion colors</label>
           <p className="muted small-t">
             {roadCount.toLocaleString()} road segments in view. {roadTrafficMode === "tomtom"
-              ? `TomTom live flow samples; latest sync ${roadTrafficUpdatedAt ? new Date(roadTrafficUpdatedAt).toLocaleTimeString() : "just now"}.`
+              ? `Fresh TomTom samples are used where available; other roads use 25–70% estimates. Latest sync ${roadTrafficUpdatedAt ? new Date(roadTrafficUpdatedAt).toLocaleTimeString() : "just now"}.`
               : roadTrafficMode === "simulated"
-                ? "Demo vehicle pressure is estimated by city section; assigned trips add live counts."
+                ? "Estimated road loads of 25–70% are used; assigned trips add app vehicle counts."
                 : roadTrafficMode === "tomtom_pending"
-                  ? "TomTom is configured; waiting for a valid traffic sample."
-                  : "TomTom traffic is unavailable; showing app-assigned vehicle counts only."}
+                  ? "Waiting for TomTom samples; roads without fresh feed use estimated 25–70% loads."
+                  : "Live traffic is unavailable; estimated road loads and app vehicle counts are used."}
           </p>
+
+          <h3>Try a checkpoint route</h3>
+          <p className="muted small-t">These sample trips start and end near TomTom checkpoints. Unmonitored road segments use estimated loads.</p>
+          <div className="preset-routes">
+            {CHECKPOINT_ROUTE_PRESETS.map(preset => (
+              <button
+                key={`${preset.from.name}-${preset.to.name}`}
+                className="btn preset-route"
+                onClick={() => void handleCheckpointRoute(preset)}
+                disabled={routeLoading || !!activeQuoteId}
+              >
+                {routeLoading ? "Finding route…" : `${preset.from.name} → ${preset.to.name}`}
+              </button>
+            ))}
+          </div>
 
           <h3>Trip history</h3>
           <ul className="history">
@@ -603,6 +671,9 @@ export default function App() {
                       {` · peak road: ${Math.round((info.route.max_utilization || 0) * 100)}%`}
                       {info.route.is_congested ? " · above 50% diversion threshold" : " · at or below 50% threshold"}
                     </span>
+                    <span className="route-source">
+                      {info.route.live_segment_count || 0} TomTom segments · {info.route.estimated_segment_count || 0} estimated
+                    </span>
                   </div>
                 ))}
                 {routeNotice && <div className="route-message">
@@ -616,7 +687,7 @@ export default function App() {
           </div>
           <h3>Rolling equity</h3>
           <p className="score">{equity}</p>
-          <p className="muted small-t">Your 30-day equity score is {equity} and cannot go below zero. When the quickest route averages more than 50% capacity use, the second-fastest available route is assigned to spread traffic.</p>
+          <p className="muted small-t">Your 30-day equity score is {equity} and cannot go below zero. If the quickest route averages over 50% load, load balancing usually assigns the second-fastest route. Scores above 5 get a 20% chance to keep the quickest route.</p>
         </aside>
       </div>
     </>
