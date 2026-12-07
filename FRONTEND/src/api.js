@@ -195,7 +195,7 @@ export async function reverseGeocode([lat, lng]) {
 export async function getTrips(userId) {
   const { data, error } = await supabase
     .from("trip_history")
-    .select("id,from_address,to_address,start_lon,start_lat,end_lon,end_lat,distance_m,eta_seconds,route_rank,reason,message,created_at")
+    .select("id,from_address,to_address,start_lon,start_lat,end_lon,end_lat,distance_m,eta_seconds,equity_delta,route_rank,reason,message,created_at")
     .eq("user_id", userId)
     .order("created_at", { ascending: false })
     .limit(10);
@@ -209,6 +209,7 @@ export async function getTrips(userId) {
     toLL: [row.end_lat, row.end_lon],
     minutes: Math.round(row.eta_seconds / 60),
     km: Number((row.distance_m / 1000).toFixed(1)),
+    equityDelta: Number(row.equity_delta || 0),
     routeRank: Number(row.route_rank || 1),
     reason: row.reason,
     message: row.message,

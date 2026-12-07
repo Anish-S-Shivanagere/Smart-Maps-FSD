@@ -241,7 +241,7 @@ export default function App() {
           "line-color": [
             "case",
             ["==", ["get", "active_vehicles"], 0], "#98a2ad",
-            ["<", ["/", ["get", "active_vehicles"], ["max", ["get", "capacity"], 1]], 0.5], "#22c55e",
+            ["<", ["/", ["get", "active_vehicles"], ["max", ["get", "capacity"], 1]], 0.35], "#22c55e",
             ["<", ["/", ["get", "active_vehicles"], ["max", ["get", "capacity"], 1]], 0.85], "#eab308",
             "#ef4444",
           ],
@@ -491,9 +491,11 @@ export default function App() {
       setRouteError("");
       setActiveIndex(0);
       setRecommendedIndex(0);
-      setEquityValue(result.rolling_equity);
       if (user?.id) await refreshSide(user.id);
-      showToast("Navigation ended. Your trip was added to history.");
+      const updatedScore = Number(result.rolling_equity);
+      if (Number.isFinite(updatedScore)) setEquityValue(updatedScore);
+      const equityDelta = Number(result.equity_delta || 0);
+      showToast(`Trip saved · ${equityDelta > 0 ? "+" : ""}${equityDelta} equity · score ${updatedScore}.`);
     } catch (error) {
       showToast(error.message || "Could not end this navigation.");
     } finally {
@@ -602,11 +604,11 @@ export default function App() {
           <label className="check"><input type="checkbox" checked={showLiveRoads} onChange={event => setShowLiveRoads(event.target.checked)} />Show congestion colors</label>
           <p className="muted small-t">
             {roadCount.toLocaleString()} road segments in view. {roadTrafficMode === "tomtom"
-              ? `Fresh TomTom samples are used where available; other roads use 25–70% estimates. Latest sync ${roadTrafficUpdatedAt ? new Date(roadTrafficUpdatedAt).toLocaleTimeString() : "just now"}.`
+              ? `Fresh TomTom samples are used where available; other roads use estimated 5–60% loads. Latest sync ${roadTrafficUpdatedAt ? new Date(roadTrafficUpdatedAt).toLocaleTimeString() : "just now"}.`
               : roadTrafficMode === "simulated"
-                ? "Estimated road loads of 25–70% are used; assigned trips add app vehicle counts."
+                ? "Estimated road loads of 5–60% are used; assigned trips add app vehicle counts."
                 : roadTrafficMode === "tomtom_pending"
-                  ? "Waiting for TomTom samples; roads without fresh feed use estimated 25–70% loads."
+                  ? "Waiting for TomTom samples; roads without fresh feed use estimated 5–60% loads."
                   : "Live traffic is unavailable; estimated road loads and app vehicle counts are used."}
           </p>
 
@@ -631,7 +633,7 @@ export default function App() {
               ? <li className="muted">No routes yet. Your assigned routes appear here.</li>
               : history.slice(0, historyExpanded ? 10 : 3).map((trip, index) => (
                 <li key={`${trip.createdAt || "trip"}-${index}`} onClick={() => !activeQuoteId && handleHistorySelect(trip)} aria-disabled={!!activeQuoteId}>
-                  {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min · {trip.routeRank === 3 ? "3rd" : trip.routeRank === 2 ? "2nd" : "shortest"}
+                  {(trip.from || "").split(",")[0]} → {(trip.to || "").split(",")[0]} · {trip.minutes} min · {trip.routeRank === 3 ? "3rd" : trip.routeRank === 2 ? "2nd" : "shortest"} · {trip.equityDelta > 0 ? "+" : ""}{trip.equityDelta} equity
                 </li>
               ))}
           </ul>
@@ -657,11 +659,14 @@ export default function App() {
               : <>
                 {routeInfo.map((info, index) => (
                   <div
-                    className={`route${index === activeIndex ? " active" : ""}`}
+                    className={`route${index === activeIndex ? " active" : ""}${index === recommendedIndex ? " assigned" : ""}`}
                     key={`${info.route.distance}-${index}`}
                     style={{ borderLeftColor: COLORS[index % COLORS.length] }}
                     onClick={() => setActiveIndex(index)}
                   >
+                    <span className={`route-badge${index === recommendedIndex ? " assigned" : index === activeIndex ? " previewing" : ""}`}>
+                      {index === recommendedIndex ? "ASSIGNED TO YOU" : index === activeIndex ? "PREVIEWING" : "ALTERNATIVE"}
+                    </span>
                     <b>{index === 0 ? "Shortest route · " : `${index + 1}${index === 1 ? "nd" : "rd"}-fastest · `}{Math.round(info.route.duration / 60)} min · {(info.route.distance / 1000).toFixed(1)} km</b>
                     <small>{index === recommendedIndex
                       ? routeNotice?.assignment_reason || "This route is assigned based on its current road load."
@@ -669,7 +674,6 @@ export default function App() {
                     <span className={`route-load${info.route.is_congested ? " congested" : ""}`}>
                       Route average: {Math.round((info.route.average_utilization || 0) * 100)}%
                       {` · peak road: ${Math.round((info.route.max_utilization || 0) * 100)}%`}
-                      {info.route.is_congested ? " · above 50% diversion threshold" : " · at or below 50% threshold"}
                     </span>
                     <span className="route-source">
                       {info.route.live_segment_count || 0} TomTom segments · {info.route.estimated_segment_count || 0} estimated
@@ -687,7 +691,7 @@ export default function App() {
           </div>
           <h3>Rolling equity</h3>
           <p className="score">{equity}</p>
-          <p className="muted small-t">Your 30-day equity score is {equity} and cannot go below zero. If the quickest route averages over 50% load, load balancing usually assigns the second-fastest route. Scores above 5 get a 20% chance to keep the quickest route.</p>
+          <p className="muted small-t">Your 30-day equity score is {equity} and cannot go below zero. If the quickest route averages over 35% load, load balancing usually assigns the second-fastest route. Scores above 5 get a 20% chance to keep the quickest route.</p>
         </aside>
       </div>
     </>

@@ -45,7 +45,7 @@ FRONTEND_ORIGINS = [
     for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
     if origin.strip()
 ]
-ROUTE1_CONGESTION_THRESHOLD = 0.50
+ROUTE1_CONGESTION_THRESHOLD = 0.35
 EQUITY_PRIORITY_SCORE_THRESHOLD = 5.0
 EQUITY_FASTEST_ROUTE_CHANCE = 0.20
 LONGITUDE_SCALE = math.cos(math.radians(13.0))
@@ -163,7 +163,7 @@ def simulated_traffic_ratio() -> float:
     """Return a startup-stable estimated load for a road without fresh live data."""
     if not SIMULATE_TRAFFIC:
         return 0.0
-    return random.uniform(0.25, 0.70)
+    return random.uniform(0.05, 0.60)
 
 
 def has_fresh_tomtom_traffic(row: dict[str, Any]) -> bool:
@@ -656,10 +656,57 @@ def rolling_equity_for_user(connection: Any, user_id: str) -> float:
         FROM public.user_equity_daily
         WHERE user_id = %s
           AND equity_day >= CURRENT_DATE - 29
+          AND equity_day <= CURRENT_DATE
         """,
         (user_id,),
     ).fetchone()
     return float(row["rolling_score"] or 0)
+
+
+def apply_equity_delta(connection: Any, user_id: str, equity_delta: int) -> float:
+    """Apply a score change without carrying invisible debt below the zero floor."""
+    connection.execute(
+        "DELETE FROM public.user_equity_daily WHERE user_id = %s AND equity_day < CURRENT_DATE - 29",
+        (user_id,),
+    )
+    row = connection.execute(
+        """
+        SELECT COALESCE(SUM(equity_delta), 0) AS raw_score
+        FROM public.user_equity_daily
+        WHERE user_id = %s
+          AND equity_day >= CURRENT_DATE - 29
+          AND equity_day <= CURRENT_DATE
+        """,
+        (user_id,),
+    ).fetchone()
+    raw_score = float(row["raw_score"] or 0)
+
+    if raw_score < 0:
+        connection.execute(
+            "DELETE FROM public.user_equity_daily WHERE user_id = %s AND equity_day >= CURRENT_DATE - 29",
+            (user_id,),
+        )
+        raw_score = 0.0
+
+    if raw_score + equity_delta < 0:
+        connection.execute(
+            "DELETE FROM public.user_equity_daily WHERE user_id = %s AND equity_day >= CURRENT_DATE - 29",
+            (user_id,),
+        )
+    else:
+        connection.execute(
+            """
+            INSERT INTO public.user_equity_daily (user_id, equity_day, equity_delta, updated_at)
+            VALUES (%s, CURRENT_DATE, %s, NOW())
+            ON CONFLICT (user_id, equity_day)
+            DO UPDATE SET
+              equity_delta = public.user_equity_daily.equity_delta + EXCLUDED.equity_delta,
+              updated_at = NOW()
+            """,
+            (user_id, equity_delta),
+        )
+
+    return rolling_equity_for_user(connection, user_id)
 
 
 def route_is_congested(route_option: dict[str, Any]) -> bool:
@@ -691,7 +738,7 @@ def route_assignment_reason(
 ) -> str:
     if route_index == 0 and route1_congested and route_count > 1:
         return (
-            f"The quickest route averages {route1_utilization:.0%} capacity use, above 50%. "
+            f"The quickest route averages {route1_utilization:.0%} capacity use, above 35%. "
             "Your equity score qualified for a 20% priority chance, and the quickest route was selected."
         )
     if route_index == 1 and route1_congested:
@@ -710,7 +757,7 @@ def route_assignment_reason(
         )
     return (
         f"The quickest route averages {route1_utilization:.0%} capacity use, "
-        "at or below the 50% load-balancing threshold."
+        "at or below the 35% load-balancing threshold."
     )
 
 
@@ -733,7 +780,7 @@ def route_traffic_reason(
             if rolling_score > EQUITY_PRIORITY_SCORE_THRESHOLD else ""
         )
         return (
-            f"The quickest route averages {route1_utilization:.0%} capacity use, above the 50% threshold. "
+            f"The quickest route averages {route1_utilization:.0%} capacity use, above the 35% threshold. "
             f"The assigned second-fastest route averages {assigned_utilization:.0%}." + priority_text
         )
     if route1_congested:
@@ -742,7 +789,7 @@ def route_traffic_reason(
             "route was available to spread traffic."
         )
     return (
-        f"The quickest route averages {route1_utilization:.0%} capacity use, at or below the 50% "
+        f"The quickest route averages {route1_utilization:.0%} capacity use, at or below the 35% "
         "load-balancing threshold."
     )
 
@@ -1168,21 +1215,7 @@ def end_navigation(
                     reason, message,
                 ),
             )
-            connection.execute(
-                """
-                INSERT INTO public.user_equity_daily (user_id, equity_day, equity_delta, updated_at)
-                VALUES (%s, CURRENT_DATE, %s, NOW())
-                ON CONFLICT (user_id, equity_day)
-                DO UPDATE SET
-                  equity_delta = public.user_equity_daily.equity_delta + EXCLUDED.equity_delta,
-                  updated_at = NOW()
-                """,
-                (user["id"], equity_delta),
-            )
-            connection.execute(
-                "DELETE FROM public.user_equity_daily WHERE user_id = %s AND equity_day < CURRENT_DATE - 29",
-                (user["id"],),
-            )
+            rolling_score = apply_equity_delta(connection, user["id"], equity_delta)
             connection.execute(
                 """
                 DELETE FROM public.trip_history
@@ -1197,7 +1230,6 @@ def end_navigation(
                 """,
                 (user["id"], user["id"]),
             )
-            rolling_score = rolling_equity_for_user(connection, user["id"])
             connection.execute(
                 """
                 INSERT INTO public.user_equity (user_id, rolling_score, updated_at)

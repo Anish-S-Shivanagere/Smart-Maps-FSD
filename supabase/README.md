@@ -8,7 +8,8 @@ In Supabase SQL Editor, run all migrations in filename order:
 2. `20261125123000_firebase_auth.sql` configures Firebase UID storage and Firebase-aware Row Level Security policies.
 3. `20261201090000_add_tomtom_traffic.sql` adds separate TomTom and user vehicle counts plus speed and sync metadata.
 4. `20261202110000_equity_routed_navigation.sql` adds route ranks and stores assigned routes until navigation ends.
-5. `20261206150000_load_balancing_history_retention.sql` adds the 50% route load-balancing threshold's score ledger, floors rolling scores at zero, and retains ten trip details per user.
+5. `20261206150000_load_balancing_history_retention.sql` adds the route load-balancing score ledger; the current routing policy diverts at a 35% average load threshold. It also floors rolling scores at zero and retains ten trip details per user.
+6. `20261207100000_equity_zero_floor.sql` normalizes the rolling ledger so losses below zero do not suppress later positive route rewards.
 
 The anon key cannot run schema changes. Apply these migrations from the SQL Editor or another database-owner connection.
 

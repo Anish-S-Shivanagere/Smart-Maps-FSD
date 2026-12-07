@@ -1,6 +1,8 @@
-# Smart Maps FSD
+﻿# Smart Maps FSD
 
 Bengaluru traffic routing app with a React and MapLibre frontend, Firebase Authentication, a FastAPI routing service, and Supabase PostGIS for road data, trip history, and realtime updates. TomTom Traffic Flow samples update matched major road segments and inform routing.
+
+See [About this app](About%20this%20app.md) for an explanation of the traffic model, route generation and assignment, equity scoring, trip history, and system architecture.
 
 ## Run locally
 
